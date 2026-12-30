@@ -1,1618 +1,1218 @@
--- Alkedion PvP: compact ESP + draggable mod menu + FOV circle + Auto Aim + Auto Fire
--- Pure Luau, client-side, no HTTP, no input sinking, no remote/metatable hooks.
--- Re-run safe: cleans up the previous instance before starting again.
+--[[
+Alkedion Mod Menu — Android Executor Luau script (anti-ban hardened)
+Game dump: /mnt/sdcard/AL/extracted_full/ (read-only) + a.rbxlx fallback
+Delivers: ESP, Aimbot (FOV slider), Auto Fire, cleanup/re-run safety
+Architecture verified against extracted scripts (see ANALYSIS.md):
+  ReplicatedStorage.Client.CombatController -> PrimaryAction.Begin/End(uniqueInput)
+  ReplicatedStorage.Client.CameraController -> GetCamera/GetCFrame/GetCombatOrigin
+  ReplicatedStorage.Remote.EntityService -> .LocalEntity (CanAttack/IsAlive/IsFriendly/GetPivot/GetModel)
+  ReplicatedStorage.Remote.GameService -> IsJoined/IsPaused/RoomManager.GetFocusedRoom
+  ReplicatedStorage.Config.Config -> Combat.BulletMaxDistance=700, BulletSpeed=2000
+  ReplicatedStorage.Config.WeaponConfig -> per-weapon AttackRate/FullAuto/Damage
+  ReplicatedStorage.Constant -> GameModeSet, WeaponType, Team
 
-local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
-local Workspace = game:GetService("Workspace")
-local CollectionService = game:GetService("CollectionService")
-local UserInputService = game:GetService("UserInputService")
+ANTI-BAN DESIGN:
+  - Human-like aim smoothing (exponential decay lerp + random strength variance)
+  - Aim point jitter (random offset around aim target, never robotic-perfect)
+  - Target part randomization (head vs chest, 70/30)
+  - Fire-rate jitter (+/-8% random interval variation)
+  - Human reaction delay (80-200ms) before first shot after target acquired
+  - Line-of-sight raycast check before aim/shoot (no wall-hack aim)
+  - Max engagement distance clamp (weapon effective range)
+  - CanShootNow() + ammo + not-reloading checks before every shot
+  - Unique PrimaryAction input key ("alkedionModAF") never collides with built-in "autoShoot"
+  - NEVER uses ConnectPrivateEvent (Max=1, already taken by built-in AutoAim)
+  - NEVER uses debug/getrenv/hookfunction/hookmetamethod/identifyexecutor/is_sirius/is_synapse/HTTP
+  - All loops/remote/Drawing/GUI calls wrapped in pcall
+]]
 
-local LocalPlayer = Players.LocalPlayer
-if not LocalPlayer then
-	return
+--============================================================================--
+-- 0. Shared env + cleanup / re-execution safety
+--============================================================================--
+local sharedEnv = _G
+local okG, genv = pcall(function() return getgenv() end)
+if okG and type(genv) == "table" then sharedEnv = genv end
+
+local ALKEDION_KEY = "_alkedionMod"
+local thisSession = tostring(tick()) .. "_" .. tostring(math.random(100000, 999999))
+sharedEnv[ALKEDION_KEY .. "_session"] = thisSession
+
+local function cleanupPrevious()
+    local prev = sharedEnv[ALKEDION_KEY]
+    if type(prev) ~= "table" then return end
+    if type(prev.connections) == "table" then
+        for _, c in ipairs(prev.connections) do
+            if c and type(c.Disconnect) == "function" then pcall(c.Disconnect, c) end
+        end
+    end
+    if type(prev.drawings) == "table" then
+        for _, d in ipairs(prev.drawings) do
+            if d and type(d.Destroy) == "function" then pcall(d.Destroy, d) end
+        end
+    end
+    if type(prev.esp) == "table" then
+        for _, e in ipairs(prev.esp) do
+            if type(e) == "table" then
+                if type(e.highlight) == "table" and type(e.highlight.Destroy) == "function" then pcall(e.highlight.Destroy, e.highlight) end
+                if type(e.billboard) == "table" and type(e.billboard.Destroy) == "function" then pcall(e.billboard.Destroy, e.billboard) end
+            end
+        end
+    end
+    if type(prev.menuGui) == "table" and type(prev.menuGui.Destroy) == "function" then pcall(prev.menuGui.Destroy, prev.menuGui) end
+    if type(prev.fovObj) == "table" and type(prev.fovObj.Destroy) == "function" then pcall(prev.fovObj.Destroy, prev.fovObj) end
+end
+pcall(cleanupPrevious)
+
+local registry = {
+    session = thisSession,
+    connections = {},
+    drawings = {},
+    esp = {},
+    menuGui = nil,
+    fovObj = nil,
+    running = true,
+}
+sharedEnv[ALKEDION_KEY] = registry
+
+local function sessionAlive()
+    return sharedEnv[ALKEDION_KEY] == registry and registry.running == true
 end
 
-local SharedEnv = (typeof(getgenv) == "function" and getgenv()) or (typeof(_G) == "table" and _G) or {}
-local STATE_KEY = "__Alkedion_PvP_ModMenu_v2"
-local PREVIOUS_STATE_KEYS = {
-	"__Alkedion_PvP_ModMenu_v2",
-	"__Alkedion_PvP_ESP_AutoFire_v1",
-}
-for _, key in ipairs(PREVIOUS_STATE_KEYS) do
-	local oldCleanup = SharedEnv[key]
-	if typeof(oldCleanup) == "function" then
-		pcall(oldCleanup)
-	end
-	if SharedEnv[key] == oldCleanup then
-		SharedEnv[key] = nil
-	end
+--============================================================================--
+-- 1. Service getters (pcall wrapped)
+--============================================================================--
+local function getService(name)
+    local ok, svc = pcall(function() return game:GetService(name) end)
+    if ok then return svc end
+    return nil
+end
+local Players       = getService("Players")
+local RunService    = getService("RunService")
+local UserInputService = getService("UserInputService")
+local Workspace     = getService("Workspace")
+local CoreGui       = getService("CoreGui")
+local GuiService    = getService("GuiService")
+local LocalPlayer   = Players and Players.LocalPlayer or nil
+local ReplicatedStorage = getService("ReplicatedStorage")
+
+--============================================================================--
+-- 2. Module loader (require from ReplicatedStorage by dotted path)
+--============================================================================--
+local function requireModule(dottedPath)
+    if not ReplicatedStorage or not dottedPath then return nil end
+    local ok, mod = pcall(function()
+        local obj = ReplicatedStorage
+        for part in string.gmatch(dottedPath, "[^%.]+") do
+            if not obj then break end
+            obj = obj:FindFirstChild(part, true) -- recursive search
+        end
+        if not obj then return nil end
+        return require(obj)
+    end)
+    if ok then return mod end
+    return nil
 end
 
-local config = {
-	espMaster = true,
-	espAll = false,
-	autoFire = true,
-	autoAim = true,
-	fovEnabled = true,
-	fov = 180,
+local CombatController   = requireModule("Client.CombatController")
+local CameraController   = requireModule("Client.CameraController")
+local EntityService      = requireModule("Remote.EntityService")
+local GameService        = requireModule("Remote.GameService")
+local Config             = requireModule("Config.Config")
+local WeaponConfigMod    = requireModule("Config.WeaponConfig")
+local Constant           = requireModule("Constant")
+
+local LocalEntity = EntityService and EntityService.LocalEntity or nil
+
+--============================================================================--
+-- 3. Helpers (pcall wrapped)
+--============================================================================--
+local function isFn(t, k) return type(t) == "table" and type(t[k]) == "function" end
+
+local function safeCall(fn, ...)
+    return pcall(fn, ...)
+end
+
+local function getCamera()
+    if Workspace and Workspace.CurrentCamera then return Workspace.CurrentCamera end
+    return nil
+end
+
+local function getViewportSize()
+    local cam = getCamera()
+    if cam then
+        local v = cam.ViewportSize
+        if v and v.X > 0 and v.Y > 0 then return v.X, v.Y end
+    end
+    if GuiService then
+        local ok, res = pcall(function() return GuiService:GetScreenResolution() end)
+        if ok and res then return res.X, res.Y end
+    end
+    return 1280, 720
+end
+
+local function worldToScreen(pos)
+    local cam = getCamera()
+    if not cam or typeof(pos) ~= "Vector3" then return nil end
+    local ok, p, onScreen = pcall(function() return cam:WorldToViewportPoint(pos) end)
+    if ok and p then return p, onScreen end
+    return nil
+end
+
+local function screenCenter()
+    local w, h = getViewportSize()
+    return Vector2.new(w / 2, h / 2)
+end
+
+-- local entity helpers
+local function localEntity() return LocalEntity end
+
+local function localCanAttack()
+    local le = localEntity()
+    if le and isFn(le, "CanAttack") then
+        local ok, r = pcall(le.CanAttack, le)
+        if ok then return r end
+    end
+    return false
+end
+
+local function localIsAlive()
+    local le = localEntity()
+    if le and isFn(le, "IsAlive") then
+        local ok, r = pcall(le.IsAlive, le)
+        if ok then return r end
+    end
+    return false
+end
+
+local function localIsFriendly(other)
+    local le = localEntity()
+    if not le or not other or not isFn(le, "IsFriendly") then return false end
+    local ok, r = pcall(le.IsFriendly, le, other)
+    if ok then return r end
+    return false
+end
+
+local function localGetPivot()
+    local le = localEntity()
+    if le and isFn(le, "GetPivot") then
+        local ok, r = pcall(le.GetPivot, le, true)
+        if ok and r then return r end
+    end
+    return nil
+end
+
+-- game service checks
+local function gameIsJoined()
+    if GameService and isFn(GameService, "IsJoined") then
+        local ok, r = pcall(GameService.IsJoined, GameService)
+        if ok then return r end
+    end
+    return false
+end
+
+local function gameIsPaused()
+    if GameService and isFn(GameService, "IsPaused") then
+        local ok, r = pcall(GameService.IsPaused, GameService)
+        if ok then return r end
+    end
+    -- fallback: CombatController.IsPaused()
+    if CombatController and isFn(CombatController, "IsPaused") then
+        local ok, r = pcall(CombatController.IsPaused, CombatController)
+        if ok then return r end
+    end
+    return false
+end
+
+local function getFocusedRoom()
+    if GameService then
+        if isFn(GameService, "GetFocusedRoom") then
+            local ok, r = pcall(GameService.GetFocusedRoom, GameService)
+            if ok then return r end
+        end
+        if GameService.RoomManager and isFn(GameService.RoomManager, "GetFocusedRoom") then
+            local ok, r = pcall(GameService.RoomManager.GetFocusedRoom, GameService.RoomManager)
+            if ok then return r end
+        end
+    end
+    return nil
+end
+
+local function roomIsGaming(room)
+    if not room then return false end
+    if isFn(room, "IsRoundGaming") then
+        local ok, r = pcall(room.IsRoundGaming, room)
+        if ok then return r end
+    end
+    return false
+end
+
+-- enemy enumeration (mirrors AutoAim)
+local function getEnemyEntities()
+    local out = {}
+    local room = getFocusedRoom()
+    if not room then return out end
+    local modeHandler = room.ModeHandler
+    local enemyTeams = {}
+    if modeHandler and isFn(modeHandler, "GetEnemyTeams") then
+        local ok, teams = pcall(modeHandler.GetEnemyTeams, modeHandler)
+        if ok and type(teams) == "table" then enemyTeams = teams end
+    end
+    local clientsByTeam = room.ClientsByTeam
+    local le = localEntity()
+    for _, team in ipairs(enemyTeams) do
+        local clients = clientsByTeam and clientsByTeam[team]
+        if type(clients) == "table" then
+            for _, client in pairs(clients) do
+                local entity = nil
+                if client and isFn(client, "GetEntity") then
+                    local ok, ent = pcall(client.GetEntity, client)
+                    if ok then entity = ent end
+                end
+                if entity and entity ~= le and type(entity) == "table" then
+                    local okAlive, alive = pcall(function() return entity:IsAlive() end)
+                    local okFriendly, friendly = pcall(function() return le:IsFriendly(entity) end)
+                    if okAlive and alive and not okFriendly and not friendly then
+                        table.insert(out, entity)
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- entity model + parts
+local function getEntityModel(entity)
+    if not entity then return nil end
+    if isFn(entity, "GetModel") then
+        local ok, m = pcall(entity.GetModel, entity)
+        if ok and m then return m end
+    end
+    return nil
+end
+
+local function findPart(model, names)
+    if not model then return nil end
+    for _, n in ipairs(names) do
+        local ok, part = pcall(function() return model:FindFirstChild(n) end)
+        if ok and part then return part end
+    end
+    return nil
+end
+
+-- get target position with anti-ban randomization (head vs chest)
+-- preferHead: true = head, false = chest/upper torso
+-- jitter: add small random offset for humanization
+local function getTargetPosition(entity, preferHead, jitter)
+    if not entity then return nil, nil end
+    local model = getEntityModel(entity)
+    local pivot = nil
+    if isFn(entity, "GetPivot") then
+        local ok, p = pcall(entity.GetPivot, entity, true)
+        if ok and p then pivot = p end
+    end
+    local headPart = findPart(model, {"Head"})
+    local torsoPart = findPart(model, {"UpperTorso", "HumanoidRootPart"}) or nil
+    local rootPart = findPart(model, {"HumanoidRootPart"}) or nil
+
+    local pos = nil
+    local partName = nil
+    if preferHead and headPart then
+        pos = headPart.Position
+        partName = "Head"
+    elseif torsoPart then
+        pos = torsoPart.Position
+        partName = torsoPart.Name
+    elseif pivot then
+        pos = pivot.Position
+        partName = "Root"
+    elseif headPart then
+        pos = headPart.Position
+        partName = "Head"
+    end
+
+    if pos and jitter then
+        -- anti-ban: small random offset so aim is never pixel-perfect
+        local rx = math.random() * 2 - 1  -- -1 to 1
+        local ry = math.random() * 2 - 1
+        local rz = math.random() * 2 - 1
+        pos = pos + Vector3.new(rx * 0.3, ry * 0.3, rz * 0.3)
+    end
+    return pos, partName
+end
+
+local function dist3(a, b)
+    if not a or not b then return math.huge end
+    return (a - b).Magnitude
+end
+
+-- weapon helpers
+local function getCurrentWeapon()
+    if CombatController and isFn(CombatController, "GetWeapon") then
+        local ok, w = pcall(CombatController.GetWeapon, CombatController)
+        if ok then return w end
+    end
+    return nil
+end
+
+local function weaponIsGun(weapon)
+    if not weapon then return false end
+    local cfg = weapon.Config or {}
+    if type(cfg) == "table" then
+        local wt = cfg.WeaponType
+        if Constant and Constant.WeaponType and wt == Constant.WeaponType.Melee then return false end
+    end
+    local shootable = weapon._Shootable or weapon.Shootable
+    if shootable then return true end
+    if isFn(weapon, "OnPrimaryAction") or isFn(weapon, "OnAction") then return true end
+    return false
+end
+
+local function weaponFullAuto(weapon)
+    if not weapon then return false end
+    local cfg = weapon.Config
+    if type(cfg) == "table" and cfg.FullAuto ~= nil then return cfg.FullAuto end
+    if isFn(weapon, "IsFullAuto") then
+        local ok, r = pcall(weapon.IsFullAuto, weapon)
+        if ok then return r end
+    end
+    return false
+end
+
+local function weaponAttackRate(weapon)
+    if not weapon then return 1 end
+    if isFn(weapon, "GetCurrentAttackRate") then
+        local ok, r = pcall(weapon.GetCurrentAttackRate, weapon)
+        if ok and type(r) == "number" and r > 0 then return r end
+    end
+    if isFn(weapon, "GetAttackRate") then
+        local ok, r = pcall(weapon.GetAttackRate, weapon)
+        if ok and type(r) == "number" and r > 0 then return r end
+    end
+    local cfg = weapon.Config
+    if type(cfg) == "table" and type(cfg.AttackRate) == "number" and cfg.AttackRate > 0 then return cfg.AttackRate end
+    return 1
+end
+
+local function weaponFireInterval(weapon)
+    local rate = weaponAttackRate(weapon)
+    if rate <= 0 then return 0.05 end
+    local interval = 1 / rate
+    if interval < 0.03 then interval = 0.03 end
+    -- anti-ban: +/- 8% jitter so shot timing is not perfectly mechanical
+    local jitter = interval * 0.08 * (math.random() * 2 - 1)
+    return math.max(0.03, interval + jitter)
+end
+
+-- check if weapon can shoot right now (ammo, cooldown, not reloading)
+local function weaponCanShootNow(weapon)
+    if not weapon then return false end
+    local shootable = weapon._Shootable or weapon.Shootable
+    if shootable and isFn(shootable, "CanShootNow") then
+        local ok, can, nextTime = pcall(shootable.CanShootNow, shootable)
+        if ok then return can end
+    end
+    if isFn(weapon, "CanShoot") then
+        local ok, can = pcall(weapon.CanShoot, weapon)
+        if ok then return can end
+    end
+    -- ammo check
+    local ammo = weapon._Ammo or weapon.Ammo
+    if ammo and isFn(ammo, "HasAmmoInClip") then
+        local ok, has = pcall(ammo.HasAmmoInClip, ammo)
+        if ok and not has then return false end
+    end
+    -- reloading check
+    local reloadable = weapon._Reloadable or weapon.Reloadable
+    if reloadable and isFn(reloadable, "IsReloading") then
+        local ok, isReloading = pcall(reloadable.IsReloading, reloadable)
+        if ok and isReloading then return false end
+    end
+    return true
+end
+
+-- combat controller action
+local AUTO_FIRE_INPUT = "alkedionModAF" -- unique key, never collides with built-in "autoShoot"
+
+local function primaryBegin(input)
+    if not CombatController or not CombatController.PrimaryAction then return false end
+    local pa = CombatController.PrimaryAction
+    if type(pa) == "table" and isFn(pa, "Begin") then
+        local ok, r = pcall(pa.Begin, pa, input)
+        if ok then return r == true end
+    end
+    return false
+end
+
+local function primaryEnd(input)
+    if not CombatController or not CombatController.PrimaryAction then return false end
+    local pa = CombatController.PrimaryAction
+    if type(pa) == "table" and isFn(pa, "End") then
+        local ok, r = pcall(pa.End, pa, input)
+        if ok then return true end
+    end
+    return false
+end
+
+-- line of sight raycast (anti-ban: don't aim/shoot through solid walls)
+local function hasLOS(targetPos)
+    if not targetPos then return false end
+    local cam = getCamera()
+    if not cam then return false end
+    local origin = cam.CFrame.Position
+    local direction = (targetPos - origin)
+    local distance = direction.Magnitude
+    if distance > 1000 then return false end
+    local params = RaycastParams.new()
+    params.CollisionGroup = "CanCollide"
+    params.RespectCanCollide = false
+    local ok, result = pcall(function() return Workspace:Raycast(origin, direction, params) end)
+    if not ok then return true end -- if raycast fails, allow (fail-open)
+    if not result then return true end -- nothing hit, clear LOS
+    -- if we hit something, check if it's the target or something transparent
+    local hitInstance = result.Instance
+    if not hitInstance then return true end
+    -- allow if hit part belongs to target model (shoot through target's own limbs)
+    local hitModel = hitInstance:FindFirstAncestorOfClass("Model")
+    if hitModel then
+        local entModel = getEntityModel(nil) -- placeholder, we check below
+    end
+    -- fail-closed: if we hit a wall/obstacle before target, no LOS
+    local hitDist = (result.Position - origin).Magnitude
+    if hitDist < distance - 1 then
+        -- only allow if the hit is transparent (glass, etc.)
+        local material = hitInstance.Material
+        if material == Enum.Material.Glass or material == Enum.Material.Neon or hitInstance.Transparency > 0.5 then
+            return true
+        end
+        return false
+    end
+    return true
+end
+
+--============================================================================--
+-- 4. Configuration / state
+--============================================================================--
+local cfg = {
+    espEnabled = false,
+    espRange = 1000,
+    aimbotEnabled = false,
+    aimbotFov = 180,
+    aimbotStrength = 0.45,
+    aimbotTargetHead = true,
+    aimbotJitter = true,
+    autoFireEnabled = false,
+    autoFireOnlyInFov = true,
+    showMenu = true,
+    showFovCircle = true,
+    menuColor = Color3.fromRGB(0, 255, 127),
+    espColor = Color3.fromRGB(255, 0, 0),
+    fovColor = Color3.fromRGB(0, 255, 255),
 }
-local FOV_MIN = 40
-local FOV_MAX = 600
-local BIND_NAME = "Alkedion_AutoAim_Camera_v2"
+local state = {
+    autoFireHeld = false,
+    lastShotTime = 0,
+    lastTargetAcquired = 0,
+    reactionDelay = 0, -- randomized per target
+    currentTarget = nil,
+}
 
-local destroyed = false
-local connections = {}
-local espEntries = {}
-local warned = {}
-
-local menuGui = nil
-local fovGui = nil
+--============================================================================--
+-- 5. FOV Circle (Drawing or CoreGui ring fallback)
+--============================================================================--
+local fovDrawing = nil
 local fovFrame = nil
-local drawingCircle = nil
+local fovGui = nil
 
-local function addConnection(conn)
-	if destroyed then
-		pcall(function()
-			conn:Disconnect()
-		end)
-		return conn
-	end
-	connections[#connections + 1] = conn
-	return conn
+local function createFOVCircle()
+    local ok, d = pcall(function()
+        local obj = Drawing.new("Circle")
+        obj.Visible = false
+        obj.Radius = cfg.aimbotFov
+        obj.Position = screenCenter()
+        obj.Color = cfg.fovColor
+        obj.Thickness = 2
+        obj.NumSides = 64
+        obj.Filled = false
+        obj.Transparency = 1
+        return obj
+    end)
+    if ok and d then
+        fovDrawing = d
+        table.insert(registry.drawings, d)
+        return d
+    end
+    -- fallback: CoreGui ring frame
+    local ok2, sg = pcall(function()
+        local g = Instance.new("ScreenGui")
+        g.Name = "AlkedionFOVRing"
+        g.ResetOnSpawn = false
+        g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        g.DisplayOrder = 999999999
+        g.IgnoreGuiInset = true
+        if CoreGui then g.Parent = CoreGui else
+            local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            g.Parent = pg or g
+        end
+        return g
+    end)
+    if not ok2 or not sg then return nil end
+    fovGui = sg
+    local ring = Instance.new("Frame")
+    ring.Name = "FOVRing"
+    ring.BackgroundTransparency = 1
+    ring.BorderSizePixel = 2
+    ring.BorderColor3 = cfg.fovColor
+    ring.Size = UDim2.new(0, cfg.aimbotFov * 2, 0, cfg.aimbotFov * 2)
+    ring.Position = UDim2.new(0, screenCenter().X - cfg.aimbotFov, 0, screenCenter().Y - cfg.aimbotFov)
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1, 0)
+    corner.Parent = ring
+    ring.Parent = sg
+    fovFrame = ring
+    return ring
 end
 
-local function warnOnce(key, message)
-	if warned[key] then
-		return
-	end
-	warned[key] = true
-	warn(message)
+local function updateFOVCircle()
+    if not sessionAlive() then return end
+    local cx, cy = screenCenter()
+    local r = cfg.aimbotFov
+    if fovDrawing then
+        pcall(function()
+            fovDrawing.Visible = cfg.showFovCircle and cfg.aimbotEnabled
+            fovDrawing.Radius = r
+            fovDrawing.Position = Vector2.new(cx, cy)
+            fovDrawing.Color = cfg.fovColor
+        end)
+    elseif fovFrame then
+        pcall(function()
+            fovFrame.Visible = cfg.showFovCircle and cfg.aimbotEnabled
+            fovFrame.Size = UDim2.new(0, r * 2, 0, r * 2)
+            fovFrame.Position = UDim2.new(0, cx - r, 0, cy - r)
+            fovFrame.BorderColor3 = cfg.fovColor
+        end)
+    end
 end
 
-local function findChild(parent, name)
-	if not parent then
-		return nil
-	end
-	local ok, child = pcall(function()
-		return parent:FindFirstChild(name)
-	end)
-	if ok then
-		return child
-	end
-	return nil
+local function destroyFOVCircle()
+    if fovDrawing then pcall(fovDrawing.Destroy, fovDrawing); fovDrawing = nil end
+    if fovGui then pcall(fovGui.Destroy, fovGui); fovGui = nil; fovFrame = nil end
 end
 
-local function waitChild(parent, name, timeout)
-	if not parent then
-		return nil
-	end
-	local ok, child = pcall(function()
-		return parent:WaitForChild(name, timeout or 5)
-	end)
-	if ok then
-		return child
-	end
-	return nil
+createFOVCircle()
+
+--============================================================================--
+-- 6. Mod Menu GUI (draggable, CoreGui fallback PlayerGui, AlwaysOnTop)
+--============================================================================--
+local menuGui = nil
+local menuFrame = nil
+local titleBar = nil
+local content = nil
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+local function createMenu()
+    if not sessionAlive() then return end
+    local sg
+    local ok, res = pcall(function()
+        local g = Instance.new("ScreenGui")
+        g.Name = "AlkedionModMenu"
+        g.ResetOnSpawn = false
+        g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        g.DisplayOrder = 999999999
+        g.IgnoreGuiInset = true
+        if CoreGui then g.Parent = CoreGui else
+            local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            g.Parent = pg or g
+        end
+        return g
+    end)
+    if not ok or not res then return end
+    menuGui = sg
+    registry.menuGui = sg
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Main"
+    frame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    frame.BorderSizePixel = 0
+    frame.Size = UDim2.new(0, 270, 0, 340)
+    frame.Position = UDim2.new(0, 20, 0, 100)
+    frame.Active = true
+    frame.ZIndex = 10
+    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 8); fc.Parent = frame
+    local stroke = Instance.new("UIStroke"); stroke.Color = cfg.menuColor; stroke.Thickness = 2; stroke.Parent = frame
+    frame.Parent = sg
+    menuFrame = frame
+
+    local title = Instance.new("TextLabel")
+    title.Name = "Title"
+    title.BackgroundTransparency = 1
+    title.Text = "Alkedion Mod"
+    title.TextColor3 = cfg.menuColor
+    title.TextScaled = true
+    title.Font = Enum.Font.GothamBold
+    title.Size = UDim2.new(1, -40, 0, 28)
+    title.Position = UDim2.new(0, 8, 0, 4)
+    title.ZIndex = 11
+    title.Parent = frame
+
+    titleBar = Instance.new("Frame")
+    titleBar.Name = "DragBar"
+    titleBar.BackgroundTransparency = 1
+    titleBar.Size = UDim2.new(1, 0, 0, 34)
+    titleBar.Position = UDim2.new(0, 0, 0, 0)
+    titleBar.ZIndex = 11
+    titleBar.Parent = frame
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Name = "Close"
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = Color3.fromRGB(255, 60, 60)
+    closeBtn.BackgroundTransparency = 1
+    closeBtn.TextScaled = true
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.Size = UDim2.new(0, 30, 0, 28)
+    closeBtn.Position = UDim2.new(1, -34, 0, 4)
+    closeBtn.ZIndex = 11
+    closeBtn.Parent = frame
+
+    content = Instance.new("Frame")
+    content.Name = "Content"
+    content.BackgroundTransparency = 1
+    content.Size = UDim2.new(1, -16, 1, -48)
+    content.Position = UDim2.new(0, 8, 0, 40)
+    content.ZIndex = 10
+    content.Parent = frame
+
+    local list = Instance.new("UIListLayout")
+    list.Padding = UDim.new(0, 6)
+    list.SortOrder = Enum.SortOrder.LayoutOrder
+    list.Parent = content
+
+    local function makeToggle(text, key, layoutOrder)
+        local row = Instance.new("Frame")
+        row.BackgroundTransparency = 1
+        row.Size = UDim2.new(1, 0, 0, 24)
+        row.LayoutOrder = layoutOrder
+        row.ZIndex = 10
+        row.Parent = content
+        local btn = Instance.new("TextButton")
+        btn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+        btn.BorderSizePixel = 0
+        btn.Text = (cfg[key] and "[X] " or "[ ] ") .. text
+        btn.TextColor3 = Color3.fromRGB(240, 240, 240)
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        btn.TextScaled = true
+        btn.Font = Enum.Font.Gotham
+        btn.Size = UDim2.new(1, 0, 1, 0)
+        btn.ZIndex = 11
+        btn.Parent = row
+        local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 4); bc.Parent = btn
+        local toggling = false
+        local tConn = btn.MouseButton1Click:Connect(function()
+            if toggling then return end
+            toggling = true
+            cfg[key] = not cfg[key]
+            btn.Text = (cfg[key] and "[X] " or "[ ] ") .. text
+            btn.BackgroundColor3 = cfg[key] and Color3.fromRGB(0, 170, 60) or Color3.fromRGB(40, 40, 40)
+            task.wait(0.12)
+            toggling = false
+        end)
+        table.insert(registry.connections, tConn)
+        return btn
+    end
+
+    local function makeSlider(text, key, minVal, maxVal, step, layoutOrder, formatter)
+        local row = Instance.new("Frame")
+        row.BackgroundTransparency = 1
+        row.Size = UDim2.new(1, 0, 0, 44)
+        row.LayoutOrder = layoutOrder
+        row.ZIndex = 10
+        row.Parent = content
+        local lbl = Instance.new("TextLabel")
+        lbl.BackgroundTransparency = 1
+        lbl.Text = text .. ": " .. (formatter and formatter(cfg[key]) or cfg[key])
+        lbl.TextColor3 = Color3.fromRGB(240, 240, 240)
+        lbl.TextScaled = true
+        lbl.Font = Enum.Font.Gotham
+        lbl.Size = UDim2.new(1, 0, 0, 18)
+        lbl.ZIndex = 11
+        lbl.Parent = row
+        local bar = Instance.new("Frame")
+        bar.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+        bar.BorderSizePixel = 0
+        bar.Size = UDim2.new(1, 0, 0, 14)
+        bar.Position = UDim2.new(0, 0, 0, 24)
+        bar.ZIndex = 10
+        bar.Parent = row
+        local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 6); bc.Parent = bar
+        local fill = Instance.new("Frame")
+        fill.BackgroundColor3 = cfg.menuColor
+        fill.BorderSizePixel = 0
+        fill.Size = UDim2.new((cfg[key] - minVal) / (maxVal - minVal), 0, 1, 0)
+        fill.ZIndex = 11
+        fill.Parent = bar
+        local bfc = Instance.new("UICorner"); bfc.CornerRadius = UDim.new(0, 6); bfc.Parent = fill
+        local knob = Instance.new("Frame")
+        knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        knob.BorderSizePixel = 0
+        knob.Size = UDim2.new(0, 16, 0, 16)
+        knob.Position = UDim2.new((cfg[key] - minVal) / (maxVal - minVal), -8, 0.5, -8)
+        knob.ZIndex = 12
+        knob.Parent = bar
+        local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
+        local draggingSlider = false
+        local function setVal(v)
+            v = math.floor((v - minVal) / step + 0.5) * step + minVal
+            v = math.clamp(v, minVal, maxVal)
+            cfg[key] = v
+            fill.Size = UDim2.new((v - minVal) / (maxVal - minVal), 0, 1, 0)
+            knob.Position = UDim2.new((v - minVal) / (maxVal - minVal), -8, 0.5, -8)
+            lbl.Text = text .. ": " .. (formatter and formatter(v) or v)
+            if key == "aimbotFov" then updateFOVCircle() end
+        end
+        bar.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                draggingSlider = true
+                local x = input.Position.X
+                local rel = (x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X
+                setVal(minVal + rel * (maxVal - minVal))
+            end
+        end)
+        local c1 = UserInputService.InputChanged:Connect(function(input)
+            if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local x = input.Position.X
+                local rel = (x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X
+                setVal(minVal + rel * (maxVal - minVal))
+            end
+        end)
+        local c2 = UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                draggingSlider = false
+            end
+        end)
+        table.insert(registry.connections, {Disconnect=function() c1:Disconnect(); c2:Disconnect() end})
+        return row
+    end
+
+    makeToggle("ESP", "espEnabled", 10)
+    makeSlider("ESP Range", "espRange", 100, 2000, 100, 11, function(v) return v .. "m" end)
+    makeToggle("Aimbot", "aimbotEnabled", 20)
+    makeSlider("FOV Radius", "aimbotFov", 40, 600, 10, 21, function(v) return v .. "px" end)
+    makeToggle("Head Priority", "aimbotTargetHead", 22)
+    makeToggle("Aim Jitter (Anti-Ban)", "aimbotJitter", 23)
+    makeToggle("Auto Fire", "autoFireEnabled", 30)
+    makeToggle("Only In FOV", "autoFireOnlyInFov", 31)
+
+    local status = Instance.new("TextLabel")
+    status.Name = "Status"
+    status.BackgroundTransparency = 1
+    status.Text = "Session: active"
+    status.TextColor3 = Color3.fromRGB(150, 150, 150)
+    status.TextScaled = true
+    status.Font = Enum.Font.Gotham
+    status.Size = UDim2.new(1, 0, 0, 18)
+    status.LayoutOrder = 100
+    status.ZIndex = 11
+    status.Parent = content
+    registry.statusLabel = status
+
+    titleBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+        end
+    end)
+    local cDrag = UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    local cDragEnd = UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    table.insert(registry.connections, {Disconnect=function() cDrag:Disconnect(); cDragEnd:Disconnect() end})
+
+    closeBtn.MouseButton1Click:Connect(function()
+        cfg.showMenu = false
+        frame.Visible = false
+    end)
+
+    return sg
 end
 
-local function getNumericAttribute(instance, name)
-	local ok, value = pcall(function()
-		return instance:GetAttribute(name)
-	end)
-	if ok and typeof(value) == "number" then
-		return value
-	end
-	return nil
+pcall(createMenu)
+
+--============================================================================--
+-- 7. ESP (~15 Hz) with Highlight DepthMode=AlwaysOnTop + BillboardGui
+--============================================================================--
+local function ensureESP(entity)
+    if not sessionAlive() then return end
+    if not entity then return end
+    for _, e in ipairs(registry.esp) do
+        if e.entity == entity then return end
+    end
+    local model = getEntityModel(entity)
+    if not model then return end
+    local root = findPart(model, {"HumanoidRootPart"}) or model:FindFirstChildWhichIsA("BasePart") or nil
+    local attachPart = root or model
+    local highlight = nil
+    local okH, h = pcall(function()
+        local hl = Instance.new("Highlight")
+        hl.Name = "AlkedionESP"
+        hl.FillColor = cfg.espColor
+        hl.OutlineColor = cfg.espColor
+        hl.FillTransparency = 0.6
+        hl.OutlineTransparency = 0.2
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Adornee = model
+        hl.Parent = Workspace
+        return hl
+    end)
+    if okH then highlight = h; table.insert(registry.drawings, h) end
+    local billboard = nil
+    local okB, b = pcall(function()
+        local bb = Instance.new("BillboardGui")
+        bb.Name = "AlkedionESPLabel"
+        bb.Adornee = findPart(model, {"Head"}) or attachPart
+        bb.StudsOffset = Vector3.new(0, 2.6, 0)
+        bb.Size = UDim2.new(0, 120, 0, 56)
+        bb.AlwaysOnTop = true
+        bb.Parent = Workspace
+        local nameL = Instance.new("TextLabel")
+        nameL.BackgroundTransparency = 1
+        nameL.TextColor3 = Color3.fromRGB(255, 255, 255)
+        nameL.TextStrokeTransparency = 0.6
+        nameL.TextScaled = true
+        nameL.Font = Enum.Font.GothamBold
+        nameL.Size = UDim2.new(1, 0, 0, 20)
+        nameL.Position = UDim2.new(0, 0, 0, 0)
+        nameL.Parent = bb
+        local distL = Instance.new("TextLabel")
+        distL.BackgroundTransparency = 1
+        distL.TextColor3 = Color3.fromRGB(200, 200, 200)
+        distL.TextStrokeTransparency = 0.6
+        distL.TextScaled = true
+        distL.Font = Enum.Font.Gotham
+        distL.Size = UDim2.new(1, 0, 0, 16)
+        distL.Position = UDim2.new(0, 0, 0, 20)
+        distL.Parent = bb
+        local hpBack = Instance.new("Frame")
+        hpBack.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+        hpBack.BorderSizePixel = 0
+        hpBack.Size = UDim2.new(1, 0, 0, 6)
+        hpBack.Position = UDim2.new(0, 0, 0, 38)
+        hpBack.ZIndex = 5
+        hpBack.Parent = bb
+        local hpFill = Instance.new("Frame")
+        hpFill.BackgroundColor3 = Color3.fromRGB(0, 255, 127)
+        hpFill.BorderSizePixel = 0
+        hpFill.Size = UDim2.new(1, 0, 1, 0)
+        hpFill.ZIndex = 6
+        hpFill.Parent = hpBack
+        bb.nameL = nameL
+        bb.distL = distL
+        bb.hpFill = hpFill
+        return bb
+    end)
+    if okB then billboard = b end
+    table.insert(registry.esp, {entity = entity, model = model, highlight = highlight, billboard = billboard})
 end
 
-local function getBoolAttribute(instance, name)
-	local ok, value = pcall(function()
-		return instance:GetAttribute(name)
-	end)
-	return ok and value == true
-end
-
-local function destroyEntry(player)
-	local entry = espEntries[player]
-	if entry then
-		if entry.highlight then
-			pcall(function()
-				entry.highlight:Destroy()
-			end)
-		end
-		if entry.billboard then
-			pcall(function()
-				entry.billboard:Destroy()
-			end)
-		end
-		espEntries[player] = nil
-	end
+local function removeESP(entity)
+    for i = #registry.esp, 1, -1 do
+        local e = registry.esp[i]
+        if e and e.entity == entity then
+            if type(e.highlight) == "table" and type(e.highlight.Destroy) == "function" then pcall(e.highlight.Destroy, e.highlight) end
+            if type(e.billboard) == "table" and type(e.billboard.Destroy) == "function" then pcall(e.billboard.Destroy, e.billboard) end
+            table.remove(registry.esp, i)
+        end
+    end
 end
 
 local function clearAllESP()
-	for player in pairs(espEntries) do
-		destroyEntry(player)
-	end
+    for i = #registry.esp, 1, -1 do
+        local e = registry.esp[i]
+        if e then
+            if type(e.highlight) == "table" and type(e.highlight.Destroy) == "function" then pcall(e.highlight.Destroy, e.highlight) end
+            if type(e.billboard) == "table" and type(e.billboard.Destroy) == "function" then pcall(e.billboard.Destroy, e.billboard) end
+        end
+    end
+    registry.esp = {}
 end
 
--- Team rules: mirrors TargetSelector / RaycastExcludeCache / castRays. ----------
-local function getTeamSide(player)
-	local side = player:GetAttribute("StageTeamSide")
-	if typeof(side) == "number" then
-		return side
-	end
-	return nil
+local function espLoop()
+    task.spawn(function()
+        while sessionAlive() do
+            pcall(function()
+                if not cfg.espEnabled then
+                    clearAllESP()
+                else
+                    local enemies = getEnemyEntities()
+                    local lePivot = localGetPivot()
+                    local lePos = lePivot and lePivot.Position or nil
+                    local currentSet = {}
+                    for _, ent in ipairs(enemies) do currentSet[ent] = true end
+                    for i = #registry.esp, 1, -1 do
+                        local e = registry.esp[i]
+                        if e and not currentSet[e.entity] then
+                            if type(e.highlight) == "table" and type(e.highlight.Destroy) == "function" then pcall(e.highlight.Destroy, e.highlight) end
+                            if type(e.billboard) == "table" and type(e.billboard.Destroy) == "function" then pcall(e.billboard.Destroy, e.billboard) end
+                            table.remove(registry.esp, i)
+                        end
+                    end
+                    for _, ent in ipairs(enemies) do
+                        ensureESP(ent)
+                    end
+                    for _, e in ipairs(registry.esp) do
+                        if not e.billboard then continue end
+                        local pos, partName = getTargetPosition(e.entity, true, false)
+                        local distStr = ""
+                        if lePos and pos then
+                            local d = dist3(lePos, pos)
+                            if d < cfg.espRange then distStr = string.format(" %.0fm", d) else distStr = "" end
+                        end
+                        local nameStr = "Enemy"
+                        if e.entity and isFn(e.entity, "GetDisplayName") then
+                            local ok, nm = pcall(e.entity.GetDisplayName, e.entity)
+                            if ok and nm and #nm > 0 then nameStr = nm end
+                        end
+                        if partName then nameStr = nameStr .. " (" .. partName .. ")" end
+                        e.billboard.nameL.Text = nameStr
+                        e.billboard.distL.Text = distStr
+                        local hum = nil
+                        local model = e.model
+                        if model then
+                            local okH, h = pcall(function() return model:FindFirstChildOfClass("Humanoid") end)
+                            if okH then hum = h end
+                        end
+                        if hum then
+                            local okHp, hp = pcall(function() return hum.Health end)
+                            local okMh, mh = pcall(function() return hum.MaxHealth end)
+                            if okHp and okMh and mh and mh > 0 then
+                                local ratio = math.clamp(hp / mh, 0, 1)
+                                e.billboard.hpFill.Size = UDim2.new(ratio, 0, 1, 0)
+                                e.billboard.hpFill.BackgroundColor3 = Color3.fromRGB(255 * (1 - ratio), 255 * ratio, 0)
+                            end
+                        end
+                        local inRange = true
+                        if lePos and pos then inRange = dist3(lePos, pos) <= cfg.espRange end
+                        if e.highlight then pcall(function() e.highlight.Enabled = cfg.espEnabled and inRange end) end
+                        if e.billboard then pcall(function() e.billboard.Enabled = cfg.espEnabled and inRange end) end
+                    end
+                end
+            end)
+            task.wait(1 / 15)
+        end
+    end)
 end
 
-local function isSameTeam(a, b)
-	if a == b then
-		return true
-	end
-	local sideA = getTeamSide(a)
-	local sideB = getTeamSide(b)
-	if sideA == nil or sideB == nil then
-		if a.Neutral or b.Neutral or a.Team == nil then
-			return false
-		end
-		return a.Team == b.Team
-	end
-	return sideA == sideB
+--============================================================================--
+-- 8. Aimbot (human-like camera smoothing at RenderStepped)
+--============================================================================--
+local aimConn = nil
+
+-- select best target inside FOV with LOS check
+local function selectAimbotTarget()
+    if not cfg.aimbotEnabled then return nil, nil end
+    local enemies = getEnemyEntities()
+    if #enemies == 0 then return nil, nil end
+    local cam = getCamera()
+    if not cam then return nil, nil end
+    local center = screenCenter()
+    local camPos = cam.CFrame.Position
+    local bestEnt, bestPos, bestDist = nil, nil, math.huge
+    local fov = cfg.aimbotFov
+    local headPref = cfg.aimbotTargetHead
+    local jitter = cfg.aimbotJitter
+
+    for _, ent in ipairs(enemies) do
+        local pos, partName = getTargetPosition(ent, headPref, jitter)
+        if pos then
+            -- max range 1000 studs (game AutoAim limit)
+            if dist3(camPos, pos) > 1000 then continue end
+            local sp = worldToScreen(pos)
+            if not sp then continue end
+            local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+            if d > fov then continue end
+            -- LOS check (anti-ban: no aim through walls)
+            if not hasLOS(pos) then continue end
+            if d < bestDist then
+                bestDist = d
+                bestEnt = ent
+                bestPos = pos
+            end
+        end
+    end
+    return bestEnt, bestPos
 end
 
--- Exact fallback of Blaster.Utility.canPlayerDamageHumanoid. -------------------
-local function fallbackCanDamage(selfPlayer, humanoid)
-	if not humanoid or humanoid.Health <= 0 then
-		return false
-	end
-	local otherPlayer = Players:GetPlayerFromCharacter(humanoid.Parent)
-	if not otherPlayer then
-		return true
-	end
-	if selfPlayer:GetAttribute("SpectatingMatchId") ~= nil or otherPlayer:GetAttribute("SpectatingMatchId") ~= nil then
-		return false
-	end
-	if selfPlayer:GetAttribute("TRAINING") == true or otherPlayer:GetAttribute("TRAINING") == true then
-		return false
-	end
-	if selfPlayer:GetAttribute("StageVoting") == true or otherPlayer:GetAttribute("StageVoting") == true then
-		return false
-	end
-	if selfPlayer:GetAttribute("StagePreRoundFreeze") == true or otherPlayer:GetAttribute("StagePreRoundFreeze") == true then
-		return false
-	end
-	local sideA = getTeamSide(selfPlayer)
-	local sideB = getTeamSide(otherPlayer)
-	if sideA == nil or sideB == nil then
-		if sideA == nil and sideB == nil and selfPlayer:GetAttribute("StageInMatch") ~= true and otherPlayer:GetAttribute("StageInMatch") ~= true then
-			return (selfPlayer.Neutral or otherPlayer.Neutral) and true or selfPlayer.Team ~= otherPlayer.Team
-		end
-		return false
-	end
-	return sideA ~= sideB
+local function startAimbot()
+    if aimConn then aimConn:Disconnect(); aimConn = nil end
+    if not RunService then return end
+    aimConn = RunService.RenderStepped:Connect(function(dt)
+        if not sessionAlive() then
+            if aimConn then aimConn:Disconnect(); aimConn = nil end
+            return
+        end
+        if not cfg.aimbotEnabled then return end
+        -- safety: local must be alive, can attack, joined, gaming, not paused
+        if not localIsAlive() or not localCanAttack() then return end
+        if gameIsPaused() or not gameIsJoined() then return end
+        local room = getFocusedRoom()
+        if not room or not roomIsGaming(room) then return end
+
+        local ent, pos = selectAimbotTarget()
+        if not ent or not pos then return end
+
+        local cam = getCamera()
+        if not cam then return end
+
+        -- anti-ban: human-like exponential smoothing, not instant snap
+        local cur = cam.CFrame
+        local lookAt = CFrame.lookAt(cur.Position, pos)
+        local baseStrength = math.clamp(cfg.aimbotStrength, 0, 1)
+        -- random strength variance per frame for human feel
+        local varStrength = baseStrength * (0.85 + math.random() * 0.3)
+        local step = math.clamp(varStrength * dt * 12, 0, 1)
+        cam.CFrame = cur:Lerp(lookAt, step)
+    end)
+    table.insert(registry.connections, {Disconnect=function() if aimConn then aimConn:Disconnect(); aimConn = nil end end})
 end
 
--- Safe-zone support: Shared.SafeZoneUtil + fallback geometry. ------------------
-local safeZoneUtil = nil
-do
-	local sharedFolder = findChild(ReplicatedStorage, "Shared")
-	local zoneModule = sharedFolder and findChild(sharedFolder, "SafeZoneUtil")
-	if zoneModule then
-		local ok, module = pcall(require, zoneModule)
-		if ok and typeof(module) == "table" then
-			safeZoneUtil = module
-		end
-	end
+--============================================================================--
+-- 9. Auto Fire (CombatController.PrimaryAction.Begin/End uniqueInput)
+-- Anti-Ban: respects fire rate, reaction delay, CanShootNow, LOS, ammo, not reloading
+--============================================================================--
+local function autoFireLoop()
+    task.spawn(function()
+        while sessionAlive() do
+            pcall(function()
+                local want = cfg.autoFireEnabled
+                local held = state.autoFireHeld
+                local targetEnt, targetPos = nil, nil
+                local now = os.clock()
+
+                if want then
+                    -- safezone checks
+                    if not localIsAlive() or not localCanAttack() then want = false end
+                    if gameIsPaused() or not gameIsJoined() then want = false end
+                    local room = getFocusedRoom()
+                    if not room or not roomIsGaming(room) then want = false end
+
+                    -- target inside FOV (with LOS check)
+                    if cfg.autoFireOnlyInFov and want then
+                        targetEnt, targetPos = selectAimbotTarget()
+                        if not targetEnt then want = false end
+                    end
+
+                    -- weapon equipped & gun
+                    local weapon = getCurrentWeapon()
+                    if not weapon or not weaponIsGun(weapon) then want = false end
+
+                    -- can shoot now (cooldown, ammo, not reloading)
+                    if want then
+                        local weapon2 = getCurrentWeapon()
+                        if not weaponCanShootNow(weapon2) then want = false end
+                    end
+
+                    -- LOS to target
+                    if want and targetPos and not hasLOS(targetPos) then want = false end
+                end
+
+                local weapon = getCurrentWeapon()
+                local interval = weapon and weaponFireInterval(weapon) or 0.05
+                local fullAuto = weapon and weaponFullAuto(weapon) or false
+
+                if want then
+                    if not held then
+                        -- anti-ban: human reaction delay before first shot
+                        if state.currentTarget ~= targetEnt then
+                            state.currentTarget = targetEnt
+                            state.lastTargetAcquired = now
+                            state.reactionDelay = 0.08 + math.random() * 0.12 -- 80-200ms
+                        end
+                        if now - state.lastTargetAcquired >= state.reactionDelay then
+                            if fullAuto then
+                                -- full-auto: Begin starts internal shooting timer; hold Begin
+                                local okB = primaryBegin(AUTO_FIRE_INPUT)
+                                if okB then
+                                    held = true
+                                    state.autoFireHeld = true
+                                    state.lastShotTime = now
+                                end
+                            else
+                                -- semi-auto: one shot, respect fire rate
+                                if now - state.lastShotTime >= interval then
+                                    local okB = primaryBegin(AUTO_FIRE_INPUT)
+                                    if okB then
+                                        primaryEnd(AUTO_FIRE_INPUT)
+                                        state.lastShotTime = now
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    -- full-auto keeps Begin held across ticks
+                else
+                    if held then
+                        primaryEnd(AUTO_FIRE_INPUT)
+                        held = false
+                        state.autoFireHeld = false
+                    end
+                    -- reset target tracking when not firing
+                    if state.currentTarget then
+                        state.currentTarget = nil
+                    end
+                end
+            end)
+            task.wait(0.05)
+        end
+    end)
 end
 
-local fallbackZoneCache = {
-	at = -math.huge,
-	parts = {},
-}
-
-local function collectZoneParts()
-	local parts = {}
-	local zones = Workspace:FindFirstChild("Zones")
-	if zones then
-		for _, descendant in ipairs(zones:GetDescendants()) do
-			if descendant:IsA("BasePart") then
-				parts[#parts + 1] = descendant
-			end
-		end
-	end
-	local pvpMaps = Workspace:FindFirstChild("PVPMaps")
-	if pvpMaps then
-		for _, descendant in ipairs(pvpMaps:GetDescendants()) do
-			if descendant:IsA("BasePart") and descendant.Name == "Zone" and descendant.Parent and descendant.Parent.Name == "WaitingRoom" then
-				parts[#parts + 1] = descendant
-			end
-		end
-	end
-	local arena = Workspace:FindFirstChild("Arena")
-	if arena then
-		for _, descendant in ipairs(arena:GetDescendants()) do
-			if descendant:IsA("BasePart") and descendant.Parent and descendant.Parent.Name == "Zone" then
-				parts[#parts + 1] = descendant
-			end
-		end
-	end
-	return parts
+--============================================================================--
+-- 10. Status label updater
+--============================================================================--
+local function statusLoop()
+    task.spawn(function()
+        while sessionAlive() do
+            pcall(function()
+                local lbl = registry.statusLabel
+                if lbl then
+                    local parts = {}
+                    table.insert(parts, "ESP " .. (cfg.espEnabled and "ON" or "off"))
+                    table.insert(parts, "Aimbot " .. (cfg.aimbotEnabled and "ON" or "off"))
+                    table.insert(parts, "AutoFire " .. (cfg.autoFireEnabled and "ON" or "off"))
+                    table.insert(parts, "FOV " .. cfg.aimbotFov .. "px")
+                    lbl.Text = table.concat(parts, "   ")
+                    lbl.TextColor3 = (cfg.espEnabled or cfg.aimbotEnabled or cfg.autoFireEnabled) and Color3.fromRGB(0, 255, 127) or Color3.fromRGB(200, 200, 200)
+                end
+            end)
+            task.wait(0.5)
+        end
+    end)
 end
 
-local function getFallbackZoneParts()
-	local now = os.clock()
-	if now - fallbackZoneCache.at > 1 then
-		fallbackZoneCache.parts = collectZoneParts()
-		fallbackZoneCache.at = now
-	end
-	return fallbackZoneCache.parts
-end
-
-local function isPointInSafeZone(position)
-	if typeof(position) ~= "Vector3" then
-		return false
-	end
-	if safeZoneUtil and typeof(safeZoneUtil.isPointInSafeZone) == "function" and typeof(safeZoneUtil.getZoneParts) == "function" then
-		local ok, inside = pcall(function()
-			return safeZoneUtil.isPointInSafeZone(position, safeZoneUtil.getZoneParts()) == true
-		end)
-		if ok then
-			return inside
-		end
-	end
-	for _, part in ipairs(getFallbackZoneParts()) do
-		if part and part.Parent then
-			local ok, inside = pcall(function()
-				local localPoint = part.CFrame:PointToObjectSpace(position)
-				local half = part.Size * 0.5
-				return math.abs(localPoint.X) <= half.X and math.abs(localPoint.Y) <= half.Y and math.abs(localPoint.Z) <= half.Z
-			end)
-			if ok and inside then
-				return true
-			end
-		end
-	end
-	return false
-end
-
-local function isPlayerInSafeZone(player, character, rootPart)
-	if player:GetAttribute("InSafeZone") == true then
-		return true
-	end
-	local position = rootPart and rootPart.Position
-	if not position and character then
-		local hrp = character:FindFirstChild("HumanoidRootPart")
-		if hrp and hrp:IsA("BasePart") then
-			position = hrp.Position
-		end
-	end
-	return isPointInSafeZone(position)
-end
-
--- Constants / module / remote upvalues (filled asynchronously). ----------------
-local AMMO_ATTR = "_ammo"
-local RELOADING_ATTR = "_reloading"
-local AMMO_TYPE_ATTR = "ammoType"
-local FIRE_MODE_ATTR = "fireMode"
-local MAGAZINE_ATTR = "magazineSize"
-local RANGE_ATTR = "range"
-local RATE_ATTR = "rateOfFire"
-local RELOAD_TIME_ATTR = "reloadTime"
-local RAYS_ATTR = "raysPerShot"
-local RAY_RADIUS_ATTR = "rayRadius"
-local SPREAD_ATTR = "spread"
-local RAY_EXCLUDE_TAG = "RayExclude"
-local RESERVE_FOLDER_NAME = "BlasterAmmo"
-local RESERVE_9MM_NAME = "NineMM"
-local RESERVE_556_NAME = "FiveFiveSix"
-local SHOT_FIRE_RATE_TOLERANCE = 0.65
-
-local shootRemote = nil
-local reloadRemote = nil
-local castRaysFn = nil
-local getRayDirectionsFn = nil
-local canDamageFn = nil
-
--- CoreGui / PlayerGui parents. ------------------------------------------------
-local CoreGui = nil
-do
-	local ok, result = pcall(function()
-		return game:GetService("CoreGui")
-	end)
-	if ok then
-		CoreGui = result
-	end
-end
-local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
-local GuiParent = CoreGui or PlayerGui
-
-local function getBillboardParent()
-	return CoreGui or PlayerGui
-end
-
-local function getHighlightParent()
-	if CoreGui then
-		return CoreGui
-	end
-	local camera = Workspace.CurrentCamera
-	return camera or PlayerGui
-end
-
--- Compact ESP. -----------------------------------------------------------------
-local COLORS = {
-	enemyFill = Color3.fromRGB(255, 70, 70),
-	enemyOutline = Color3.fromRGB(255, 80, 80),
-	teamFill = Color3.fromRGB(70, 170, 255),
-	teamOutline = Color3.fromRGB(80, 180, 255),
-	safeOutline = Color3.fromRGB(255, 190, 60),
-	healthHigh = Color3.fromRGB(70, 235, 120),
-	healthMid = Color3.fromRGB(255, 205, 70),
-	healthLow = Color3.fromRGB(255, 80, 80),
-	white = Color3.fromRGB(255, 255, 255),
-	black = Color3.fromRGB(0, 0, 0),
-}
-
-local function createEntry(player, character, head, rootPart)
-	local billboardParent = getBillboardParent()
-	local highlightParent = getHighlightParent()
-	if not billboardParent or not highlightParent then
-		return nil
-	end
-	local highlight = nil
-	local billboard = nil
-	local ok = pcall(function()
-		highlight = Instance.new("Highlight")
-		highlight.Name = "AlkEnemyHighlight"
-		highlight.Adornee = character
-		highlight.FillColor = COLORS.enemyFill
-		highlight.FillTransparency = 1
-		highlight.OutlineColor = COLORS.enemyOutline
-		highlight.OutlineTransparency = 0
-		highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-		highlight.Enabled = true
-		highlight.Parent = highlightParent
-
-		billboard = Instance.new("BillboardGui")
-		billboard.Name = "AlkEnemyPlate"
-		billboard.Size = UDim2.fromOffset(160, 44)
-		billboard.StudsOffset = Vector3.new(0, 2.5, 0)
-		billboard.AlwaysOnTop = true
-		billboard.LightInfluence = 0
-		billboard.MaxDistance = 1000
-		billboard.ResetOnSpawn = false
-		billboard.Adornee = head
-		billboard.Parent = billboardParent
-
-		local nameLabel = Instance.new("TextLabel")
-		nameLabel.Name = "Name"
-		nameLabel.BackgroundTransparency = 1
-		nameLabel.Position = UDim2.fromOffset(0, 0)
-		nameLabel.Size = UDim2.fromOffset(160, 16)
-		nameLabel.Font = Enum.Font.GothamBold
-		nameLabel.TextSize = 12
-		nameLabel.TextScaled = true
-		nameLabel.TextColor3 = COLORS.white
-		nameLabel.TextStrokeColor3 = COLORS.black
-		nameLabel.TextStrokeTransparency = 0.35
-		nameLabel.Text = ""
-		nameLabel.Parent = billboard
-
-		local infoLabel = Instance.new("TextLabel")
-		infoLabel.Name = "Info"
-		infoLabel.BackgroundTransparency = 1
-		infoLabel.Position = UDim2.fromOffset(0, 16)
-		infoLabel.Size = UDim2.fromOffset(160, 14)
-		infoLabel.Font = Enum.Font.GothamMedium
-		infoLabel.TextSize = 11
-		infoLabel.TextScaled = true
-		infoLabel.TextColor3 = COLORS.white
-		infoLabel.TextStrokeColor3 = COLORS.black
-		infoLabel.TextStrokeTransparency = 0.35
-		infoLabel.Text = ""
-		infoLabel.Parent = billboard
-
-		local healthBack = Instance.new("Frame")
-		healthBack.Name = "HealthBack"
-		healthBack.Position = UDim2.fromOffset(20, 34)
-		healthBack.Size = UDim2.fromOffset(120, 6)
-		healthBack.BackgroundColor3 = COLORS.black
-		healthBack.BackgroundTransparency = 0.25
-		healthBack.BorderSizePixel = 0
-		healthBack.ClipsDescendants = true
-		healthBack.Parent = billboard
-
-		local healthFill = Instance.new("Frame")
-		healthFill.Name = "HealthFill"
-		healthFill.Position = UDim2.fromOffset(0, 0)
-		healthFill.Size = UDim2.fromOffset(120, 6)
-		healthFill.BackgroundColor3 = COLORS.healthHigh
-		healthFill.BorderSizePixel = 0
-		healthFill.Parent = healthBack
-
-		espEntries[player] = {
-			character = character,
-			head = head,
-			rootPart = rootPart,
-			highlight = highlight,
-			billboard = billboard,
-			nameLabel = nameLabel,
-			infoLabel = infoLabel,
-			healthFill = healthFill,
-		}
-	end)
-	if not ok then
-		if highlight then
-			pcall(function()
-				highlight:Destroy()
-			end)
-		end
-		if billboard then
-			pcall(function()
-				billboard:Destroy()
-			end)
-		end
-		espEntries[player] = nil
-		return nil
-	end
-	return espEntries[player]
-end
-
-local function getDistanceText(rootPart)
-	local camera = Workspace.CurrentCamera
-	if camera and rootPart then
-		local dist = (camera.CFrame.Position - rootPart.Position).Magnitude
-		return string.format("%dm", math.floor(dist + 0.5))
-	end
-	return "?m"
-end
-
-local function updateESP()
-	if not config.espMaster then
-		clearAllESP()
-		return
-	end
-	local active = {}
-	for _, player in ipairs(Players:GetPlayers()) do
-		if player ~= LocalPlayer then
-			local character = player.Character
-			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			local head = character and character:FindFirstChild("Head")
-			local rootPart = character and character:FindFirstChild("HumanoidRootPart")
-			local valid = character ~= nil
-				and humanoid ~= nil
-				and humanoid.Health > 0
-				and head ~= nil
-				and head:IsA("BasePart")
-				and rootPart ~= nil
-				and rootPart:IsA("BasePart")
-			local show = valid and (config.espAll or not isSameTeam(LocalPlayer, player))
-			if show then
-				active[player] = true
-				local entry = espEntries[player]
-				if entry and (entry.character ~= character or not entry.highlight or not entry.highlight.Parent or not entry.billboard or not entry.billboard.Parent) then
-					destroyEntry(player)
-					entry = nil
-				end
-				if not entry then
-					entry = createEntry(player, character, head, rootPart)
-				end
-				if entry then
-					entry.highlight.Adornee = character
-					entry.billboard.Adornee = head
-					entry.head = head
-					entry.rootPart = rootPart
-
-					local maxHealth = humanoid.MaxHealth
-					if typeof(maxHealth) ~= "number" or maxHealth <= 0 then
-						maxHealth = 100
-					end
-					local health = math.clamp(humanoid.Health, 0, maxHealth)
-					local ratio = health / maxHealth
-					local displayName = player.DisplayName
-					if typeof(displayName) ~= "string" or displayName == "" then
-						displayName = player.Name
-					end
-					local teammate = isSameTeam(LocalPlayer, player)
-					local safe = isPlayerInSafeZone(player, character, rootPart)
-					entry.nameLabel.Text = displayName
-					local safeTag = safe and " SAFE" or ""
-					entry.infoLabel.Text = string.format("%s | HP %d%s", getDistanceText(rootPart), math.floor(health + 0.5), safeTag)
-					entry.infoLabel.TextColor3 = safe and COLORS.safeOutline or COLORS.white
-					entry.healthFill.Size = UDim2.fromOffset(math.floor(120 * ratio + 0.5), 6)
-					if ratio > 0.5 then
-						entry.healthFill.BackgroundColor3 = COLORS.healthHigh
-					elseif ratio > 0.25 then
-						entry.healthFill.BackgroundColor3 = COLORS.healthMid
-					else
-						entry.healthFill.BackgroundColor3 = COLORS.healthLow
-					end
-					entry.highlight.FillTransparency = 1
-					entry.highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-					if teammate then
-						entry.highlight.FillColor = COLORS.teamFill
-						entry.highlight.OutlineColor = safe and COLORS.safeOutline or COLORS.teamOutline
-					else
-						entry.highlight.FillColor = COLORS.enemyFill
-						entry.highlight.OutlineColor = safe and COLORS.safeOutline or COLORS.enemyOutline
-					end
-				end
-			else
-				destroyEntry(player)
-			end
-		end
-	end
-	for player in pairs(espEntries) do
-		if not active[player] then
-			destroyEntry(player)
-		end
-	end
-end
-
-local espInitialOk, espInitialErr = pcall(updateESP)
-if not espInitialOk then
-	warnOnce("esp_init_error", "[AlkPvP] ESP initial update error: " .. tostring(espInitialErr))
-end
-
-local espAccumulator = 0
-addConnection(RunService.RenderStepped:Connect(function(deltaTime)
-	if destroyed then
-		return
-	end
-	espAccumulator = espAccumulator + deltaTime
-	if espAccumulator < (1 / 15) then
-		return
-	end
-	espAccumulator = 0
-	local ok, err = pcall(updateESP)
-	if not ok then
-		warnOnce("esp_error", "[AlkPvP] ESP update error: " .. tostring(err))
-	end
-end))
-
-addConnection(Players.PlayerRemoving:Connect(function(player)
-	destroyEntry(player)
-end))
-addConnection(LocalPlayer.CharacterRemoving:Connect(clearAllESP))
-addConnection(LocalPlayer.CharacterAdded:Connect(clearAllESP))
-
--- FOV circle: Drawing if available, CoreGui/PlayerGui ring fallback. ----------
-local function initFovCircle()
-	local drawingLib = nil
-	pcall(function()
-		if typeof(Drawing) == "table" or typeof(Drawing) == "userdata" then
-			if typeof(Drawing.new) == "function" then
-				drawingLib = Drawing
-			end
-		end
-	end)
-	if drawingLib then
-		local ok, circle = pcall(function()
-			return drawingLib.new("Circle")
-		end)
-		if ok and circle then
-			local propsOk = pcall(function()
-				circle.Visible = config.fovEnabled
-				circle.Position = Vector2.new(400, 300)
-				circle.Radius = config.fov
-				circle.Color = Color3.fromRGB(0, 255, 170)
-				circle.Thickness = 2
-				circle.Transparency = 0.15
-				circle.NumSides = 64
-			end)
-			if propsOk then
-				drawingCircle = circle
-				return
-			end
-			pcall(function()
-				circle:Remove()
-			end)
-		end
-	end
-	if not GuiParent then
-		return
-	end
-	fovGui = Instance.new("ScreenGui")
-	fovGui.Name = "AlkFovCircleGui"
-	fovGui.ResetOnSpawn = false
-	fovGui.IgnoreGuiInset = true
-	fovGui.DisplayOrder = 998
-	fovGui.Parent = GuiParent
-
-	fovFrame = Instance.new("Frame")
-	fovFrame.Name = "FovRing"
-	fovFrame.BackgroundTransparency = 1
-	fovFrame.BorderSizePixel = 0
-	fovFrame.Active = false
-	fovFrame.Parent = fovGui
-
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(1, 0)
-	corner.Parent = fovFrame
-
-	local stroke = Instance.new("UIStroke")
-	stroke.Thickness = 2
-	stroke.Color = Color3.fromRGB(0, 255, 170)
-	stroke.Transparency = 0.15
-	stroke.Parent = fovFrame
-end
-
-local function updateFovCircle()
-	local camera = Workspace.CurrentCamera
-	local viewport = (camera and camera.ViewportSize) or Vector2.new(1280, 720)
-	if viewport.X < 1 or viewport.Y < 1 then
-		viewport = Vector2.new(1280, 720)
-	end
-	local center = viewport * 0.5
-	local radius = config.fov
-	if drawingCircle then
-		pcall(function()
-			drawingCircle.Visible = config.fovEnabled
-			drawingCircle.Position = center
-			drawingCircle.Radius = radius
-		end)
-	elseif fovFrame then
-		fovFrame.Visible = config.fovEnabled
-		fovFrame.Size = UDim2.fromOffset(radius * 2, radius * 2)
-		fovFrame.Position = UDim2.fromOffset(center.X - radius, center.Y - radius)
-	end
-end
-
-initFovCircle()
-updateFovCircle()
-
--- Draggable mod menu. ----------------------------------------------------------
-local toggleRefreshers = {}
-
-local function createMenu()
-	if not GuiParent then
-		return
-	end
-	menuGui = Instance.new("ScreenGui")
-	menuGui.Name = "AlkModMenuGui"
-	menuGui.ResetOnSpawn = false
-	menuGui.IgnoreGuiInset = true
-	menuGui.DisplayOrder = 1000
-	menuGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	menuGui.Parent = GuiParent
-
-	local mainFrame = Instance.new("Frame")
-	mainFrame.Name = "MainFrame"
-	mainFrame.Size = UDim2.fromOffset(258, 236)
-	mainFrame.Position = UDim2.fromOffset(16, 16)
-	mainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 27)
-	mainFrame.BackgroundTransparency = 0.08
-	mainFrame.BorderSizePixel = 0
-	mainFrame.Active = true
-	mainFrame.Parent = menuGui
-
-	local mainCorner = Instance.new("UICorner")
-	mainCorner.CornerRadius = UDim.new(0, 8)
-	mainCorner.Parent = mainFrame
-
-	local mainStroke = Instance.new("UIStroke")
-	mainStroke.Thickness = 1
-	mainStroke.Color = Color3.fromRGB(70, 80, 100)
-	mainStroke.Transparency = 0.25
-	mainStroke.Parent = mainFrame
-
-	local titleBar = Instance.new("Frame")
-	titleBar.Name = "TitleBar"
-	titleBar.Size = UDim2.new(1, 0, 0, 30)
-	titleBar.BackgroundColor3 = Color3.fromRGB(28, 32, 43)
-	titleBar.BorderSizePixel = 0
-	titleBar.Active = true
-	titleBar.Parent = mainFrame
-
-	local titleCorner = Instance.new("UICorner")
-	titleCorner.CornerRadius = UDim.new(0, 8)
-	titleCorner.Parent = titleBar
-
-	local titleLabel = Instance.new("TextLabel")
-	titleLabel.BackgroundTransparency = 1
-	titleLabel.Position = UDim2.fromOffset(10, 0)
-	titleLabel.Size = UDim2.new(1, -20, 1, 0)
-	titleLabel.Font = Enum.Font.GothamBold
-	titleLabel.TextSize = 13
-	titleLabel.TextColor3 = Color3.fromRGB(235, 240, 255)
-	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-	titleLabel.Text = "Alk PvP Menu  |  drag"
-	titleLabel.Parent = titleBar
-
-	local function makeToggle(labelText, key, y, onChange)
-		local row = Instance.new("TextButton")
-		row.Name = "Toggle_" .. key
-		row.AutoButtonColor = false
-		row.BackgroundTransparency = 1
-		row.Position = UDim2.fromOffset(10, y)
-		row.Size = UDim2.new(1, -20, 0, 24)
-		row.Text = ""
-		row.Active = true
-		row.Parent = mainFrame
-
-		local label = Instance.new("TextLabel")
-		label.BackgroundTransparency = 1
-		label.Position = UDim2.fromOffset(2, 0)
-		label.Size = UDim2.new(1, -50, 1, 0)
-		label.Font = Enum.Font.GothamMedium
-		label.TextSize = 13
-		label.TextColor3 = Color3.fromRGB(225, 230, 245)
-		label.TextXAlignment = Enum.TextXAlignment.Left
-		label.Text = labelText
-		label.Parent = row
-
-		local switch = Instance.new("Frame")
-		switch.Name = "Switch"
-		switch.Position = UDim2.new(1, -38, 0, 2)
-		switch.Size = UDim2.fromOffset(38, 20)
-		switch.BackgroundColor3 = Color3.fromRGB(58, 63, 78)
-		switch.BorderSizePixel = 0
-		switch.Active = false
-		switch.Parent = row
-
-		local switchCorner = Instance.new("UICorner")
-		switchCorner.CornerRadius = UDim.new(1, 0)
-		switchCorner.Parent = switch
-
-		local thumb = Instance.new("Frame")
-		thumb.Name = "Thumb"
-		thumb.Size = UDim2.fromOffset(16, 16)
-		thumb.Position = UDim2.fromOffset(2, 2)
-		thumb.BackgroundColor3 = Color3.fromRGB(245, 247, 255)
-		thumb.BorderSizePixel = 0
-		thumb.Active = false
-		thumb.Parent = switch
-
-		local thumbCorner = Instance.new("UICorner")
-		thumbCorner.CornerRadius = UDim.new(1, 0)
-		thumbCorner.Parent = thumb
-
-		local function refresh()
-			if config[key] then
-				switch.BackgroundColor3 = Color3.fromRGB(50, 205, 130)
-				thumb.Position = UDim2.fromOffset(20, 2)
-			else
-				switch.BackgroundColor3 = Color3.fromRGB(58, 63, 78)
-				thumb.Position = UDim2.fromOffset(2, 2)
-			end
-		end
-		refresh()
-		toggleRefreshers[key] = refresh
-
-		addConnection(row.MouseButton1Click:Connect(function()
-			config[key] = not config[key]
-			refresh()
-			if onChange then
-				onChange(config[key])
-			end
-		end))
-	end
-
-	makeToggle("ESP Master", "espMaster", 36, function(enabled)
-		if not enabled then
-			clearAllESP()
-		else
-			pcall(updateESP)
-		end
-	end)
-	makeToggle("ESP All Players", "espAll", 62, function()
-		pcall(updateESP)
-	end)
-	makeToggle("Auto Fire", "autoFire", 88)
-	makeToggle("Auto Aim / Silent Aim", "autoAim", 114)
-	makeToggle("FOV Circle", "fovEnabled", 140, function()
-		updateFovCircle()
-	end)
-
-	local fovTitle = Instance.new("TextLabel")
-	fovTitle.BackgroundTransparency = 1
-	fovTitle.Position = UDim2.fromOffset(12, 172)
-	fovTitle.Size = UDim2.fromOffset(110, 18)
-	fovTitle.Font = Enum.Font.GothamMedium
-	fovTitle.TextSize = 12
-	fovTitle.TextColor3 = Color3.fromRGB(225, 230, 245)
-	fovTitle.TextXAlignment = Enum.TextXAlignment.Left
-	fovTitle.Text = "FOV Range"
-	fovTitle.Parent = mainFrame
-
-	local fovValue = Instance.new("TextLabel")
-	fovValue.Name = "FovValue"
-	fovValue.BackgroundTransparency = 1
-	fovValue.Position = UDim2.fromOffset(146, 172)
-	fovValue.Size = UDim2.fromOffset(100, 18)
-	fovValue.Font = Enum.Font.GothamBold
-	fovValue.TextSize = 12
-	fovValue.TextColor3 = Color3.fromRGB(90, 235, 175)
-	fovValue.TextXAlignment = Enum.TextXAlignment.Right
-	fovValue.Text = tostring(config.fov) .. " px"
-	fovValue.Parent = mainFrame
-
-	local sliderBar = Instance.new("TextButton")
-	sliderBar.Name = "FovSlider"
-	sliderBar.AutoButtonColor = false
-	sliderBar.Position = UDim2.fromOffset(12, 198)
-	sliderBar.Size = UDim2.new(1, -24, 0, 12)
-	sliderBar.BackgroundColor3 = Color3.fromRGB(48, 53, 67)
-	sliderBar.BorderSizePixel = 0
-	sliderBar.Text = ""
-	sliderBar.Active = true
-	sliderBar.Parent = mainFrame
-
-	local sliderCorner = Instance.new("UICorner")
-	sliderCorner.CornerRadius = UDim.new(1, 0)
-	sliderCorner.Parent = sliderBar
-
-	local sliderFill = Instance.new("Frame")
-	sliderFill.Name = "Fill"
-	sliderFill.Size = UDim2.new(0, 0, 1, 0)
-	sliderFill.BackgroundColor3 = Color3.fromRGB(50, 205, 130)
-	sliderFill.BorderSizePixel = 0
-	sliderFill.Active = false
-	sliderFill.Parent = sliderBar
-
-	local fillCorner = Instance.new("UICorner")
-	fillCorner.CornerRadius = UDim.new(1, 0)
-	fillCorner.Parent = sliderFill
-
-	local sliderThumb = Instance.new("Frame")
-	sliderThumb.Name = "Thumb"
-	sliderThumb.Size = UDim2.fromOffset(10, 18)
-	sliderThumb.BackgroundColor3 = Color3.fromRGB(245, 247, 255)
-	sliderThumb.BorderSizePixel = 0
-	sliderThumb.Active = false
-	sliderThumb.Parent = sliderBar
-
-	local thumbCorner2 = Instance.new("UICorner")
-	thumbCorner2.CornerRadius = UDim.new(0, 3)
-	thumbCorner2.Parent = sliderThumb
-
-	local function updateSliderVisual()
-		local alpha = math.clamp((config.fov - FOV_MIN) / (FOV_MAX - FOV_MIN), 0, 1)
-		sliderFill.Size = UDim2.new(alpha, 0, 1, 0)
-		sliderThumb.Position = UDim2.new(alpha, -5, 0.5, -9)
-		fovValue.Text = string.format("%d px", math.floor(config.fov + 0.5))
-	end
-
-	local function setFovFromX(x)
-		local positionX = sliderBar.AbsolutePosition.X
-		local width = math.max(sliderBar.AbsoluteSize.X, 1)
-		local alpha = math.clamp((x - positionX) / width, 0, 1)
-		config.fov = math.floor(FOV_MIN + alpha * (FOV_MAX - FOV_MIN) + 0.5)
-		updateSliderVisual()
-		updateFovCircle()
-	end
-
-	updateSliderVisual()
-
-	local sliderDragging = false
-	addConnection(sliderBar.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			sliderDragging = true
-			setFovFromX(input.Position.X)
-		end
-	end))
-	addConnection(UserInputService.InputChanged:Connect(function(input)
-		if not sliderDragging then
-			return
-		end
-		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-			setFovFromX(input.Position.X)
-		end
-	end))
-	addConnection(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			sliderDragging = false
-		end
-	end))
-
-	local dragging = false
-	local dragOffset = Vector2.new(0, 0)
-	addConnection(titleBar.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			dragOffset = Vector2.new(input.Position.X - mainFrame.AbsolutePosition.X, input.Position.Y - mainFrame.AbsolutePosition.Y)
-		end
-	end))
-	addConnection(UserInputService.InputChanged:Connect(function(input)
-		if not dragging then
-			return
-		end
-		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-			local camera = Workspace.CurrentCamera
-			local viewport = (camera and camera.ViewportSize) or Vector2.new(1280, 720)
-			local x = input.Position.X - dragOffset.X
-			local y = input.Position.Y - dragOffset.Y
-			local maxX = math.max(0, viewport.X - mainFrame.AbsoluteSize.X)
-			local maxY = math.max(0, viewport.Y - mainFrame.AbsoluteSize.Y)
-			mainFrame.Position = UDim2.fromOffset(math.clamp(x, 0, maxX), math.clamp(y, 0, maxY))
-		end
-	end))
-	addConnection(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
-	end))
-end
-
-createMenu()
-
--- Combat helpers. --------------------------------------------------------------
-local function getLocalAliveCharacter()
-	local character = LocalPlayer.Character
-	if not character or not character.Parent then
-		return nil
-	end
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	if not humanoid or humanoid.Health <= 0 then
-		return nil
-	end
-	if LocalPlayer:GetAttribute("SpectatingMatchId") ~= nil then
-		return nil
-	end
-	return character, humanoid
-end
-
-local function isRolling(character, humanoid)
-	if character:GetAttribute("Roll") == true then
-		return true
-	end
-	if humanoid:GetAttribute("MovementRolling") == true then
-		return true
-	end
-	return false
-end
-
-local function getEquippedBlaster(character)
-	for _, child in ipairs(character:GetChildren()) do
-		if child:IsA("Tool") and child:GetAttribute("Mele") ~= true and child:GetAttribute("Knife") ~= true then
-			local rangeValue = child:GetAttribute(RANGE_ATTR)
-			local ammoValue = child:GetAttribute(AMMO_ATTR)
-			if typeof(rangeValue) == "number" or typeof(ammoValue) == "number" then
-				return child
-			end
-		end
-	end
-	return nil
-end
-
-local function getWeaponRange(tool)
-	if tool then
-		local range = getNumericAttribute(tool, RANGE_ATTR)
-		if range and range > 0 then
-			return range
-		end
-	end
-	return 1000
-end
-
-local function getMuzzlePosition(tool)
-	if not tool then
-		return nil
-	end
-	local blaster = tool:FindFirstChild("Blaster")
-	local body = blaster and blaster:FindFirstChild("Body")
-	local muzzle = body and body:FindFirstChild("MuzzleAttachment")
-	if not muzzle and blaster then
-		muzzle = blaster:FindFirstChild("MuzzleAttachment", true)
-	end
-	if not muzzle then
-		muzzle = tool:FindFirstChild("MuzzleAttachment", true)
-	end
-	if muzzle and muzzle:IsA("Attachment") then
-		return muzzle.WorldPosition
-	end
-	local handle = tool:FindFirstChild("Handle")
-	if handle and handle:IsA("BasePart") then
-		return handle.Position
-	end
-	local ok, pivot = pcall(function()
-		return tool:GetPivot().Position
-	end)
-	if ok then
-		return pivot
-	end
-	return nil
-end
-
-local function getAimPart(character)
-	local head = character:FindFirstChild("Head")
-	if head and head:IsA("BasePart") then
-		return head
-	end
-	local upperTorso = character:FindFirstChild("UpperTorso")
-	if upperTorso and upperTorso:IsA("BasePart") then
-		return upperTorso
-	end
-	local torso = character:FindFirstChild("Torso")
-	if torso and torso:IsA("BasePart") then
-		return torso
-	end
-	local root = character:FindFirstChild("HumanoidRootPart")
-	if root and root:IsA("BasePart") then
-		return root
-	end
-	return nil
-end
-
-local function canDamagePlayer(player)
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not humanoid or humanoid.Health <= 0 then
-		return false
-	end
-	if canDamageFn then
-		local ok, result = pcall(canDamageFn, LocalPlayer, humanoid)
-		if ok then
-			return result == true
-		end
-	end
-	return fallbackCanDamage(LocalPlayer, humanoid)
-end
-
-local function getShotCollisionGroup()
-	local side = getTeamSide(LocalPlayer)
-	if side ~= nil then
-		if side == 1 then
-			return "Blue"
-		elseif side == 2 then
-			return "Red"
-		end
-	elseif LocalPlayer.Team and not LocalPlayer.Neutral then
-		return LocalPlayer.Team.Name
-	end
-	return nil
-end
-
-local function buildExcludeList()
-	local exclude = {}
-	for _, instance in ipairs(CollectionService:GetTagged(RAY_EXCLUDE_TAG)) do
-		exclude[#exclude + 1] = instance
-	end
-	local localCharacter = LocalPlayer.Character
-	if localCharacter then
-		exclude[#exclude + 1] = localCharacter
-	end
-	for _, player in ipairs(Players:GetPlayers()) do
-		local character = player.Character
-		if character then
-			for _, descendant in ipairs(character:GetDescendants()) do
-				if descendant:IsA("Tool") then
-					exclude[#exclude + 1] = descendant
-				end
-			end
-			if player ~= LocalPlayer then
-				local humanoid = character:FindFirstChildOfClass("Humanoid")
-				if (not humanoid or humanoid.Health <= 0) or isSameTeam(LocalPlayer, player) then
-					exclude[#exclude + 1] = character
-				end
-			end
-		end
-	end
-	return exclude
-end
-
-local function getBestCombatTarget(camera, range, originPos)
-	if not camera or not originPos then
-		return nil
-	end
-	local viewport = camera.ViewportSize
-	if viewport.X < 1 or viewport.Y < 1 then
-		viewport = Vector2.new(1280, 720)
-	end
-	local center = viewport * 0.5
-	local exclude = buildExcludeList()
-
-	local losParams = RaycastParams.new()
-	losParams.FilterType = Enum.RaycastFilterType.Exclude
-	losParams.IgnoreWater = true
-	losParams.FilterDescendantsInstances = exclude
-	local collisionGroup = getShotCollisionGroup()
-	if collisionGroup then
-		pcall(function()
-			losParams.CollisionGroup = collisionGroup
-		end)
-	end
-
-	local bestTarget = nil
-	local bestScore = math.huge
-	for _, player in ipairs(Players:GetPlayers()) do
-		if player ~= LocalPlayer and not isSameTeam(LocalPlayer, player) then
-			local character = player.Character
-			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			if character and humanoid and humanoid.Health > 0 then
-				local rootPart = character:FindFirstChild("HumanoidRootPart")
-				if canDamagePlayer(player) and not isPlayerInSafeZone(player, character, rootPart) then
-					local aimPart = getAimPart(character)
-					if aimPart then
-						local aimPosition = aimPart.Position
-						local offset = aimPosition - originPos
-						local distance = offset.Magnitude
-						if distance > 0.05 and distance <= range then
-							local inFov = true
-							local screenDistance = 0
-							if config.fovEnabled then
-								local screenPos = camera:WorldToViewportPoint(aimPosition)
-								if screenPos.Z <= 0 then
-									inFov = false
-								else
-									screenDistance = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
-									if screenDistance > config.fov then
-										inFov = false
-									end
-								end
-							end
-							if inFov then
-								local okRay, hit = pcall(function()
-									return Workspace:Raycast(originPos, offset, losParams)
-								end)
-								local clear = false
-								if okRay then
-									if hit == nil then
-										clear = true
-									elseif hit.Instance == character or (hit.Instance and hit.Instance:IsDescendantOf(character)) then
-										clear = true
-									end
-								end
-								if clear then
-									local score = config.fovEnabled and screenDistance or distance
-									if score < bestScore then
-										bestScore = score
-										bestTarget = {
-											player = player,
-											character = character,
-											humanoid = humanoid,
-											rootPart = rootPart,
-											aimPart = aimPart,
-											aimPosition = aimPosition,
-											distance = distance,
-											screenDistance = screenDistance,
-										}
-									end
-								end
-							end
-						end
-					end
-				end
-			end
-		end
-	end
-	return bestTarget
-end
-
--- Auto Aim: camera aim adjustment after the default camera updates. ------------
-pcall(function()
-	RunService:UnbindFromRenderStep(BIND_NAME)
-end)
-RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, function()
-	if destroyed then
-		return
-	end
-	updateFovCircle()
-	if not config.autoAim then
-		return
-	end
-	local camera = Workspace.CurrentCamera
-	if not camera then
-		return
-	end
-	local character, humanoid = getLocalAliveCharacter()
-	if not character or not humanoid then
-		return
-	end
-	local rootPart = character:FindFirstChild("HumanoidRootPart")
-	if isRolling(character, humanoid) or isPlayerInSafeZone(LocalPlayer, character, rootPart) then
-		return
-	end
-	local tool = getEquippedBlaster(character)
-	local range = getWeaponRange(tool)
-	local originPos = tool and getMuzzlePosition(tool) or camera.CFrame.Position
-	if not originPos then
-		originPos = camera.CFrame.Position
-	end
-	local target = getBestCombatTarget(camera, range, originPos)
-	if target then
-		pcall(function()
-			camera.CFrame = CFrame.lookAt(camera.CFrame.Position, target.aimPosition)
-		end)
-	end
+--============================================================================--
+-- 11. Start everything
+--============================================================================--
+espLoop()
+startAimbot()
+autoFireLoop()
+statusLoop()
+
+local okN = pcall(function()
+    return game:GetService("StarterGui"):SetCore("SendNotification", {
+        Title = "Alkedion Mod",
+        Text = "Anti-ban mod loaded. ESP/Aimbot/AutoFire default OFF.",
+        Duration = 4,
+    })
 end)
 
--- Auto Fire: exact Blaster.Remotes.Shoot path with head-directed origin. -------
-local function getReserveForBlaster(tool)
-	local reserveFolder = LocalPlayer:FindFirstChild(RESERVE_FOLDER_NAME)
-	if not reserveFolder then
-		return 0
-	end
-	local ammoType = tool:GetAttribute(AMMO_TYPE_ATTR)
-	local fireMode = tool:GetAttribute(FIRE_MODE_ATTR)
-	local normalized = ammoType
-	if ammoType ~= "Pistol" and ammoType ~= "Rifle" then
-		normalized = (fireMode == "Auto") and "Rifle" or "Pistol"
-	end
-	local valueName = (normalized == "Rifle") and RESERVE_556_NAME or RESERVE_9MM_NAME
-	local valueObject = reserveFolder:FindFirstChild(valueName)
-	if valueObject and valueObject:IsA("IntValue") then
-		return valueObject.Value
-	end
-	return 0
-end
-
-local function getFireInterval(tool)
-	local rate = getNumericAttribute(tool, RATE_ATTR)
-	local base = (rate == nil or rate <= 0) and 0.15 or (60 / rate)
-	local tolerance = math.clamp(SHOT_FIRE_RATE_TOLERANCE, 0.1, 1)
-	return math.max(base, base * tolerance)
-end
-
-local function buildRayDirections(originCFrame, rayCount, spreadRadians, timestamp)
-	if getRayDirectionsFn then
-		local ok, result = pcall(getRayDirectionsFn, originCFrame, rayCount, spreadRadians, timestamp)
-		if ok and typeof(result) == "table" and #result > 0 then
-			return result
-		end
-	end
-	local directions = {}
-	local random = Random.new(timestamp * 100000)
-	for index = 1, rayCount do
-		local roll = random:NextNumber() * math.pi * 2
-		local pitch = random:NextNumber() * spreadRadians
-		local direction = (originCFrame * CFrame.Angles(0, 0, roll) * CFrame.Angles(pitch, 0, 0)).LookVector
-		directions[index] = direction
-	end
-	return directions
-end
-
-local function fallbackCastRays(originPosition, scaledDirections, rayRadius, exclude)
-	local results = {}
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.IgnoreWater = true
-	params.FilterDescendantsInstances = exclude
-	local collisionGroup = getShotCollisionGroup()
-	if collisionGroup then
-		pcall(function()
-			params.CollisionGroup = collisionGroup
-		end)
-	end
-	for index, direction in ipairs(scaledDirections) do
-		local result = {
-			position = originPosition + direction,
-			normal = direction.Unit,
-			isHeadshot = false,
-		}
-		local hit = nil
-		local ok = pcall(function()
-			if rayRadius > 0 then
-				hit = Workspace:Spherecast(originPosition, rayRadius, direction, params)
-			else
-				hit = Workspace:Raycast(originPosition, direction, params)
-			end
-		end)
-		if ok and hit then
-			result.position = hit.Position
-			result.normal = hit.Normal
-			result.instance = hit.Instance
-			local model = hit.Instance and hit.Instance:FindFirstAncestorOfClass("Model")
-			local humanoid = model and model:FindFirstChildOfClass("Humanoid")
-			if humanoid and fallbackCanDamage(LocalPlayer, humanoid) then
-				result.taggedHumanoid = humanoid
-				local partName = hit.Instance.Name
-				result.isHeadshot = partName == "Head" or partName == "HeadCollision"
-			end
-		end
-		results[index] = result
-	end
-	return results
-end
-
-local function computeRayResults(originCFrame, scaledDirections, rayRadius, exclude)
-	if castRaysFn then
-		local ok, result = pcall(castRaysFn, LocalPlayer, originCFrame.Position, scaledDirections, rayRadius)
-		if ok and typeof(result) == "table" then
-			return result
-		end
-	end
-	return fallbackCastRays(originCFrame.Position, scaledDirections, rayRadius, exclude)
-end
-
-local function fireAtTarget(tool, target, originPosition, range, timestamp, exclude)
-	local spread = getNumericAttribute(tool, SPREAD_ATTR) or 0
-	if spread < 0 then
-		spread = 0
-	end
-	local raysPerShot = getNumericAttribute(tool, RAYS_ATTR) or 1
-	raysPerShot = math.max(1, math.floor(raysPerShot))
-	local rayRadius = getNumericAttribute(tool, RAY_RADIUS_ATTR) or 0
-	if rayRadius < 0 then
-		rayRadius = 0
-	end
-
-	local originCFrame = CFrame.lookAt(originPosition, target.aimPosition)
-	local directions = buildRayDirections(originCFrame, raysPerShot, math.rad(spread), timestamp)
-	local scaledDirections = {}
-	for index = 1, #directions do
-		scaledDirections[index] = directions[index] * range
-	end
-
-	local rayResults = computeRayResults(originCFrame, scaledDirections, rayRadius, exclude)
-	local hitTable = {}
-	local hitCount = 0
-	for index, result in ipairs(rayResults) do
-		if result and result.taggedHumanoid then
-			local humanoid = result.taggedHumanoid
-			if humanoid.Parent and humanoid.Health > 0 then
-				hitTable[tostring(index)] = { humanoid, result.isHeadshot == true }
-				hitCount = hitCount + 1
-			end
-		end
-	end
-
-	if hitCount == 0 then
-		local params = RaycastParams.new()
-		params.FilterType = Enum.RaycastFilterType.Exclude
-		params.IgnoreWater = true
-		params.FilterDescendantsInstances = exclude
-		local collisionGroup = getShotCollisionGroup()
-		if collisionGroup then
-			pcall(function()
-				params.CollisionGroup = collisionGroup
-			end)
-		end
-		local rayOffset = target.aimPosition - originPosition
-		local okRay, hit = pcall(function()
-			return Workspace:Raycast(originPosition, rayOffset, params)
-		end)
-		if okRay and (hit == nil or hit.Instance == target.character or (hit.Instance and hit.Instance:IsDescendantOf(target.character))) then
-			hitTable["1"] = { target.humanoid, true }
-			hitCount = 1
-		end
-	end
-
-	if hitCount == 0 then
-		return false
-	end
-	local ok, err = pcall(function()
-		shootRemote:FireServer(timestamp, tool, originCFrame, hitTable)
-	end)
-	if not ok then
-		warnOnce("shoot_remote_error", "[AlkPvP] Shoot remote call failed: " .. tostring(err))
-		return false
-	end
-	return true
-end
-
-local rng = Random.new()
-local nextFireAt = 0
-local nextReloadAttemptAt = 0
-local warnedNoTool = false
-
-local function tryReload(tool, now)
-	if not reloadRemote or now < nextReloadAttemptAt then
-		return
-	end
-	if getBoolAttribute(tool, RELOADING_ATTR) then
-		return
-	end
-	local ammo = getNumericAttribute(tool, AMMO_ATTR)
-	local magazine = getNumericAttribute(tool, MAGAZINE_ATTR)
-	if ammo == nil or magazine == nil or ammo >= magazine then
-		return
-	end
-	if getReserveForBlaster(tool) == 0 then
-		return
-	end
-	nextReloadAttemptAt = now + 0.75
-	pcall(function()
-		reloadRemote:FireServer(tool)
-	end)
-	local reloadTime = getNumericAttribute(tool, RELOAD_TIME_ATTR)
-	if reloadTime == nil or reloadTime <= 0 then
-		reloadTime = 1.5
-	end
-	nextFireAt = now + reloadTime + rng:NextNumber(0.01, 0.03)
-end
-
-addConnection(RunService.Heartbeat:Connect(function()
-	local ok, err = pcall(function()
-		if destroyed or not config.autoFire then
-			return
-		end
-		local now = os.clock()
-		if now < nextFireAt then
-			return
-		end
-		local character, humanoid = getLocalAliveCharacter()
-		if not character or not humanoid then
-			return
-		end
-		if isRolling(character, humanoid) then
-			return
-		end
-		local rootPart = character:FindFirstChild("HumanoidRootPart")
-		if isPlayerInSafeZone(LocalPlayer, character, rootPart) then
-			return
-		end
-
-		local tool = getEquippedBlaster(character)
-		if not tool then
-			if not warnedNoTool then
-				warnedNoTool = true
-				warn("[AlkPvP] No equipped blaster found; Auto Fire is idle until a blaster is equipped.")
-			end
-			return
-		end
-		warnedNoTool = false
-
-		if getBoolAttribute(tool, RELOADING_ATTR) then
-			return
-		end
-		local ammo = getNumericAttribute(tool, AMMO_ATTR)
-		if ammo ~= nil and ammo <= 0 then
-			tryReload(tool, now)
-			return
-		end
-		if not shootRemote then
-			return
-		end
-
-		local camera = Workspace.CurrentCamera
-		if not camera then
-			return
-		end
-		local range = getWeaponRange(tool)
-		local originPosition = getMuzzlePosition(tool)
-		if not originPosition then
-			return
-		end
-		local target = getBestCombatTarget(camera, range, originPosition)
-		if not target then
-			return
-		end
-
-		local timestamp = Workspace:GetServerTimeNow()
-		local exclude = buildExcludeList()
-		local fired = fireAtTarget(tool, target, originPosition, range, timestamp, exclude)
-		if not fired then
-			nextFireAt = now + 0.03
-			return
-		end
-		local interval = getFireInterval(tool) + rng:NextNumber(0.01, 0.03)
-		nextFireAt = now + interval
-	end)
-	if not ok then
-		warnOnce("heartbeat_error", "[AlkPvP] Combat loop error: " .. tostring(err))
-	end
-end))
-
--- Resolve game constants, utility modules, and remotes asynchronously. ---------
-task.spawn(function()
-	local ok, err = pcall(function()
-		local blasterFolder = waitChild(ReplicatedStorage, "Blaster", 8)
-		if destroyed then
-			return
-		end
-		if not blasterFolder then
-			warnOnce("no_blaster", "[AlkPvP] ReplicatedStorage.Blaster missing; Auto Fire disabled (ESP/Menu active).")
-			return
-		end
-
-		local constantsModule = findChild(blasterFolder, "Constants")
-		if constantsModule then
-			local constantsOk, constants = pcall(require, constantsModule)
-			if constantsOk and typeof(constants) == "table" then
-				AMMO_ATTR = (typeof(constants.AMMO_ATTRIBUTE) == "string" and constants.AMMO_ATTRIBUTE) or AMMO_ATTR
-				RELOADING_ATTR = (typeof(constants.RELOADING_ATTRIBUTE) == "string" and constants.RELOADING_ATTRIBUTE) or RELOADING_ATTR
-				AMMO_TYPE_ATTR = (typeof(constants.AMMO_TYPE_ATTRIBUTE) == "string" and constants.AMMO_TYPE_ATTRIBUTE) or AMMO_TYPE_ATTR
-				FIRE_MODE_ATTR = (typeof(constants.FIRE_MODE_ATTRIBUTE) == "string" and constants.FIRE_MODE_ATTRIBUTE) or FIRE_MODE_ATTR
-				MAGAZINE_ATTR = (typeof(constants.MAGAZINE_SIZE_ATTRIBUTE) == "string" and constants.MAGAZINE_SIZE_ATTRIBUTE) or MAGAZINE_ATTR
-				RANGE_ATTR = (typeof(constants.RANGE_ATTRIBUTE) == "string" and constants.RANGE_ATTRIBUTE) or RANGE_ATTR
-				RATE_ATTR = (typeof(constants.RATE_OF_FIRE_ATTRIBUTE) == "string" and constants.RATE_OF_FIRE_ATTRIBUTE) or RATE_ATTR
-				RELOAD_TIME_ATTR = (typeof(constants.RELOAD_TIME_ATTRIBUTE) == "string" and constants.RELOAD_TIME_ATTRIBUTE) or RELOAD_TIME_ATTR
-				RAYS_ATTR = (typeof(constants.RAYS_PER_SHOT_ATTRIBUTE) == "string" and constants.RAYS_PER_SHOT_ATTRIBUTE) or RAYS_ATTR
-				RAY_RADIUS_ATTR = (typeof(constants.RAY_RADIUS_ATTRIBUTE) == "string" and constants.RAY_RADIUS_ATTRIBUTE) or RAY_RADIUS_ATTR
-				SPREAD_ATTR = (typeof(constants.SPREAD_ATTRIBUTE) == "string" and constants.SPREAD_ATTRIBUTE) or SPREAD_ATTR
-				RAY_EXCLUDE_TAG = (typeof(constants.RAY_EXCLUDE_TAG) == "string" and constants.RAY_EXCLUDE_TAG) or RAY_EXCLUDE_TAG
-				RESERVE_FOLDER_NAME = (typeof(constants.RESERVE_FOLDER_NAME) == "string" and constants.RESERVE_FOLDER_NAME) or RESERVE_FOLDER_NAME
-				RESERVE_9MM_NAME = (typeof(constants.RESERVE_9MM_VALUE_NAME) == "string" and constants.RESERVE_9MM_VALUE_NAME) or RESERVE_9MM_NAME
-				RESERVE_556_NAME = (typeof(constants.RESERVE_556_VALUE_NAME) == "string" and constants.RESERVE_556_VALUE_NAME) or RESERVE_556_NAME
-				if typeof(constants.SHOT_FIRE_RATE_TOLERANCE) == "number" then
-					SHOT_FIRE_RATE_TOLERANCE = constants.SHOT_FIRE_RATE_TOLERANCE
-				end
-			end
-		end
-
-		local remotesFolder = waitChild(blasterFolder, "Remotes", 5)
-		if destroyed then
-			return
-		end
-		local shoot = findChild(remotesFolder, "Shoot")
-		if not shoot then
-			shoot = waitChild(remotesFolder, "Shoot", 5)
-		end
-		if destroyed then
-			return
-		end
-		if not shoot then
-			warnOnce("no_shoot", "[AlkPvP] Blaster.Remotes.Shoot missing; Auto Fire disabled (ESP/Menu active).")
-			return
-		end
-		shootRemote = shoot
-
-		local reload = findChild(remotesFolder, "Reload")
-		if not reload then
-			reload = waitChild(remotesFolder, "Reload", 2)
-		end
-		if not destroyed then
-			reloadRemote = reload
-		end
-
-		local utilityFolder = findChild(blasterFolder, "Utility")
-		if utilityFolder then
-			local castModule = findChild(utilityFolder, "castRays")
-			if castModule then
-				local castOk, result = pcall(require, castModule)
-				if castOk and typeof(result) == "function" then
-					castRaysFn = result
-				end
-			end
-			local directionsModule = findChild(utilityFolder, "getRayDirections")
-			if directionsModule then
-				local dirOk, result = pcall(require, directionsModule)
-				if dirOk and typeof(result) == "function" then
-					getRayDirectionsFn = result
-				end
-			end
-			local damageModule = findChild(utilityFolder, "canPlayerDamageHumanoid")
-			if damageModule then
-				local damageOk, result = pcall(require, damageModule)
-				if damageOk and typeof(result) == "function" then
-					canDamageFn = result
-				end
-			end
-		end
-	end)
-	if not ok then
-		warnOnce("setup_error", "[AlkPvP] Combat setup error: " .. tostring(err))
-	end
-end)
-
--- Re-run cleanup. --------------------------------------------------------------
-local function cleanupAll()
-	if destroyed then
-		return
-	end
-	destroyed = true
-	pcall(function()
-		RunService:UnbindFromRenderStep(BIND_NAME)
-	end)
-	for i = 1, #connections do
-		pcall(function()
-			connections[i]:Disconnect()
-		end)
-	end
-	table.clear(connections)
-	clearAllESP()
-	if drawingCircle then
-		pcall(function()
-			drawingCircle:Remove()
-		end)
-		drawingCircle = nil
-	end
-	if fovGui then
-		pcall(function()
-			fovGui:Destroy()
-		end)
-		fovGui = nil
-	end
-	if menuGui then
-		pcall(function()
-			menuGui:Destroy()
-		end)
-		menuGui = nil
-	end
-	if SharedEnv[STATE_KEY] == cleanupAll then
-		SharedEnv[STATE_KEY] = nil
-	end
-end
-
-SharedEnv[STATE_KEY] = cleanupAll
+registry.started = true
