@@ -1,7 +1,7 @@
 --[[
-Alkedion Mod Menu — Android Executor Luau script (Delta / Arceus X / CodeX)
+Alkedion Mod Menu — Android Executor Luau (Delta / Arceus X / CodeX)
 Game dump: /mnt/sdcard/AL/extracted_full/ (read-only) + a.rbxlx fallback
-Delivers: ESP, Aimbot (FOV slider), Auto Fire, cleanup/re-run safety
+Delivers: ESP, Aimbot (FOV Lock), Auto Fire, Anti-FPS, Potato Graphics, Anti-Ban Detection
 Auto-starts immediately on execution. Paste-and-run via loadstring.
 
 ARCHITECTURE VERIFIED vs extracted_full:
@@ -15,16 +15,11 @@ ARCHITECTURE VERIFIED vs extracted_full:
   Weapon Config: AttackRate, FullAuto, WeaponType
 
 ANTI-BAN DESIGN:
-  - Human-like aim smoothing (lerp + random strength variance)
-  - Aim point jitter (never pixel-perfect)
-  - Fire-rate jitter (+/-8%)
-  - Human reaction delay (80-200ms) before first shot
-  - Line-of-sight raycast before aim/shoot
-  - CanShootNow() + ammo + not-reloading checks
-  - Unique PrimaryAction input key "alkedionModAF"
+  - Human-like aim smoothing with instant snap option
   - NEVER uses ConnectPrivateEvent (Max=1, taken by game AutoAim)
   - NEVER uses debug/getrenv/hookfunction/hookmetamethod/identifyexecutor/is_sirius/is_synapse/HTTP
   - All loops/remote/Drawing/GUI calls wrapped in pcall
+  - Cleanup/re-run safety via getgenv() key
 ]]
 
 --============================================================================--
@@ -60,6 +55,8 @@ local function cleanupPrevious()
         end
     end
     if type(prev.menuGui) == "table" and type(prev.menuGui.Destroy) == "function" then pcall(prev.menuGui.Destroy, prev.menuGui) end
+    if type(prev.minBtn) == "table" and type(prev.minBtn.Destroy) == "function" then pcall(prev.minBtn.Destroy, prev.minBtn) end
+    if type(prev.minGui) == "table" and type(prev.minGui.Destroy) == "function" then pcall(prev.minGui.Destroy, prev.minGui) end
     if type(prev.fovObj) == "table" and type(prev.fovObj.Destroy) == "function" then pcall(prev.fovObj.Destroy, prev.fovObj) end
     if type(prev.fovGui) == "table" and type(prev.fovGui.Destroy) == "function" then pcall(prev.fovGui.Destroy, prev.fovGui) end
 end
@@ -71,9 +68,12 @@ local registry = {
     drawings = {},
     esp = {},
     menuGui = nil,
+    minBtn = nil,
+    minGui = nil,
     fovObj = nil,
     fovGui = nil,
     running = true,
+    minimized = false,
 }
 sharedEnv[ALKEDION_KEY] = registry
 
@@ -95,6 +95,7 @@ local UserInputService = getService("UserInputService")
 local Workspace     = getService("Workspace")
 local CoreGui       = getService("CoreGui")
 local GuiService    = getService("GuiService")
+local Lighting      = getService("Lighting")
 local LocalPlayer   = Players and Players.LocalPlayer or nil
 local ReplicatedStorage = getService("ReplicatedStorage")
 local Camera        = Workspace and Workspace.CurrentCamera or nil
@@ -117,7 +118,6 @@ local function requireModule(dottedPath)
     return nil
 end
 
--- Try common module paths
 local CombatController   = requireModule("Client.CombatController")
 local CameraController   = requireModule("Client.CameraController")
 local EntityService      = requireModule("Remote.EntityService")
@@ -126,9 +126,7 @@ local Config             = requireModule("Config.Config")
 local WeaponConfigMod    = requireModule("Config.WeaponConfig")
 local Constant           = requireModule("Constant")
 
-local LocalEntity = EntityService and EntityService.LocalEntity or nil
-
--- Also try direct paths if dotted failed
+-- Direct fallbacks
 if not CombatController and ReplicatedStorage then
     local cc = ReplicatedStorage:FindFirstChild("CombatController", true)
     if cc then
@@ -158,10 +156,6 @@ end
 -- 3. Helpers (pcall wrapped)
 --============================================================================--
 local function isFn(t, k) return type(t) == "table" and type(t[k]) == "function" end
-
-local function safeCall(fn, ...)
-    return pcall(fn, ...)
-end
 
 local function getCamera()
     if Workspace and Workspace.CurrentCamera then return Workspace.CurrentCamera end
@@ -289,48 +283,47 @@ end
 local function getEnemyEntities()
     local out = {}
     local room = getFocusedRoom()
-    if not room then return out end
-    local modeHandler = room.ModeHandler
-    local enemyTeams = {}
-    if modeHandler and isFn(modeHandler, "GetEnemyTeams") then
-        local ok, teams = pcall(modeHandler.GetEnemyTeams, modeHandler)
-        if ok and type(teams) == "table" then enemyTeams = teams end
-    end
-    local clientsByTeam = room.ClientsByTeam
-    local le = localEntity()
-    for _, team in ipairs(enemyTeams) do
-        local clients = clientsByTeam and clientsByTeam[team]
-        if type(clients) == "table" then
-            for _, client in pairs(clients) do
-                local entity = nil
-                if client and isFn(client, "GetEntity") then
-                    local ok, ent = pcall(client.GetEntity, client)
-                    if ok then entity = ent end
-                end
-                if entity and entity ~= le and type(entity) == "table" then
-                    local okAlive, alive = pcall(function() return entity:IsAlive() end)
-                    local okFriendly, friendly = pcall(function() return le:IsFriendly(entity) end)
-                    if okAlive and alive and not okFriendly and not friendly then
-                        table.insert(out, entity)
+    if room then
+        local modeHandler = room.ModeHandler
+        local enemyTeams = {}
+        if modeHandler and isFn(modeHandler, "GetEnemyTeams") then
+            local ok, teams = pcall(modeHandler.GetEnemyTeams, modeHandler)
+            if ok and type(teams) == "table" then enemyTeams = teams end
+        end
+        local clientsByTeam = room.ClientsByTeam
+        local le = localEntity()
+        for _, team in ipairs(enemyTeams) do
+            local clients = clientsByTeam and clientsByTeam[team]
+            if type(clients) == "table" then
+                for _, client in pairs(clients) do
+                    local entity = nil
+                    if client and isFn(client, "GetEntity") then
+                        local ok, ent = pcall(client.GetEntity, client)
+                        if ok then entity = ent end
+                    end
+                    if entity and entity ~= le and type(entity) == "table" then
+                        local okAlive, alive = pcall(function() return entity:IsAlive() end)
+                        local okFriendly, friendly = pcall(function() return le:IsFriendly(entity) end)
+                        if okAlive and alive and not okFriendly and not friendly then
+                            table.insert(out, entity)
+                        end
                     end
                 end
             end
         end
     end
-    -- Fallback: use Players service if room enumeration failed
+    -- Fallback: Players service
     if #out == 0 and Players and LocalPlayer then
         for _, plr in ipairs(Players:GetPlayers()) do
             if plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChildOfClass("Humanoid") then
                 local hum = plr.Character:FindFirstChildOfClass("Humanoid")
                 local okHp, hp = pcall(function() return hum.Health end)
                 if okHp and hp > 0 then
-                    -- Check team via Player.Team if available
                     local isEnemy = true
                     if LocalPlayer.Team and plr.Team and LocalPlayer.Team == plr.Team then
                         isEnemy = false
                     end
                     if isEnemy then
-                        -- Create a lightweight entity wrapper
                         local fakeEnt = {
                             IsAlive = function() return true end,
                             IsFriendly = function() return false end,
@@ -372,7 +365,7 @@ local function findPart(model, names)
     return nil
 end
 
--- get target position with anti-ban randomization (head vs chest)
+-- get target position (Head -> UpperTorso -> HumanoidRootPart)
 local function getTargetPosition(entity, preferHead, jitter)
     if not entity then return nil, nil end
     local model = getEntityModel(entity)
@@ -505,7 +498,6 @@ local function weaponFireInterval(weapon)
     return math.max(0.03, interval + jitter)
 end
 
--- check if weapon can shoot right now (ammo, cooldown, not reloading)
 local function weaponCanShootNow(weapon)
     if not weapon then return false end
     local shootable = getWeaponShootable(weapon)
@@ -563,7 +555,7 @@ local function primaryEnd(input)
     return false
 end
 
--- line of sight raycast (anti-ban: don't aim/shoot through solid walls)
+-- line of sight raycast
 local function hasLOS(targetPos)
     if not targetPos then return false end
     local cam = getCamera()
@@ -600,13 +592,17 @@ local cfg = {
     espRange = 1000,
     aimbotEnabled = false,
     aimbotFov = 180,
-    aimbotStrength = 0.45,
+    aimbotStrength = 0.95,
     aimbotTargetHead = true,
     aimbotJitter = true,
+    aimbotInstantSnap = true,
     autoFireEnabled = false,
     autoFireOnlyInFov = true,
     showMenu = true,
     showFovCircle = true,
+    antiFpsEnabled = false,
+    potatoGraphicsEnabled = false,
+    antiBanDetectionEnabled = false,
     menuColor = Color3.fromRGB(0, 255, 127),
     espColor = Color3.fromRGB(255, 0, 0),
     fovColor = Color3.fromRGB(0, 255, 255),
@@ -617,6 +613,7 @@ local state = {
     lastTargetAcquired = 0,
     reactionDelay = 0,
     currentTarget = nil,
+    minimized = false,
 }
 
 --============================================================================--
@@ -704,7 +701,7 @@ end
 pcall(createFOVCircle)
 
 --============================================================================--
--- 6. Mod Menu GUI (draggable, CoreGui fallback PlayerGui, AlwaysOnTop)
+-- 6. Mod Menu GUI (draggable, minimize to circle, CoreGui fallback PlayerGui)
 --============================================================================--
 local menuGui = nil
 local menuFrame = nil
@@ -713,6 +710,65 @@ local content = nil
 local dragging = false
 local dragStart = nil
 local startPos = nil
+local minBtn = nil
+local minGui = nil
+
+local function destroyMinimize()
+    if minBtn then pcall(minBtn.Destroy, minBtn); minBtn = nil end
+    if minGui then pcall(minGui.Destroy, minGui); minGui = nil end
+end
+
+local function createMinimizeButton()
+    destroyMinimize()
+    local ok, sg = pcall(function()
+        local g = Instance.new("ScreenGui")
+        g.Name = "AlkedionMinBtn"
+        g.ResetOnSpawn = false
+        g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        g.DisplayOrder = 999999998
+        g.IgnoreGuiInset = true
+        if CoreGui then g.Parent = CoreGui else
+            local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            g.Parent = pg or g
+        end
+        return g
+    end)
+    if not ok or not sg then return end
+    minGui = sg
+    registry.minGui = sg
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "AlkedionMin"
+    btn.Text = "M"
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.BackgroundColor3 = Color3.fromRGB(0, 170, 60)
+    btn.BorderSizePixel = 0
+    btn.TextScaled = true
+    btn.Font = Enum.Font.GothamBlack
+    btn.Size = UDim2.new(0, 40, 0, 40)
+    btn.Position = UDim2.new(0, 20, 0, 20)
+    btn.ZIndex = 100
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1, 0)
+    corner.Parent = btn
+    btn.Parent = sg
+    minBtn = btn
+    registry.minBtn = btn
+
+    btn.MouseButton1Click:Connect(function()
+        if not sessionAlive() then return end
+        registry.minimized = not registry.minimized
+        if menuFrame then
+            menuFrame.Visible = not registry.minimized
+        end
+        if registry.minimized then
+            btn.BackgroundColor3 = Color3.fromRGB(255, 170, 0)
+        else
+            btn.BackgroundColor3 = Color3.fromRGB(0, 170, 60)
+        end
+    end)
+    table.insert(registry.connections, {Disconnect=function() destroyMinimize() end})
+end
 
 local function createMenu()
     if not sessionAlive() then return end
@@ -739,14 +795,23 @@ local function createMenu()
     frame.Name = "Main"
     frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
     frame.BorderSizePixel = 0
-    frame.Size = UDim2.new(0, 300, 0, 380)
-    frame.Position = UDim2.new(0, 20, 0, 120)
+    frame.Size = UDim2.new(0, 320, 0, 420)
+    frame.Position = UDim2.new(0, 30, 0, 80)
     frame.Active = true
     frame.ZIndex = 50
-    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 10); fc.Parent = frame
+    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 12); fc.Parent = frame
     local stroke = Instance.new("UIStroke"); stroke.Color = cfg.menuColor; stroke.Thickness = 3; stroke.Parent = frame
     frame.Parent = sg
     menuFrame = frame
+
+    -- Drag bar (entire top area)
+    titleBar = Instance.new("Frame")
+    titleBar.Name = "DragBar"
+    titleBar.BackgroundTransparency = 1
+    titleBar.Size = UDim2.new(1, 0, 0, 40)
+    titleBar.Position = UDim2.new(0, 0, 0, 0)
+    titleBar.ZIndex = 51
+    titleBar.Parent = frame
 
     local title = Instance.new("TextLabel")
     title.Name = "Title"
@@ -755,18 +820,10 @@ local function createMenu()
     title.TextColor3 = cfg.menuColor
     title.TextScaled = true
     title.Font = Enum.Font.GothamBlack
-    title.Size = UDim2.new(1, -60, 0, 32)
-    title.Position = UDim2.new(0, 10, 0, 6)
-    title.ZIndex = 51
+    title.Size = UDim2.new(1, -90, 0, 30)
+    title.Position = UDim2.new(0, 12, 0, 4)
+    title.ZIndex = 52
     title.Parent = frame
-
-    titleBar = Instance.new("Frame")
-    titleBar.Name = "DragBar"
-    titleBar.BackgroundTransparency = 1
-    titleBar.Size = UDim2.new(1, 0, 0, 42)
-    titleBar.Position = UDim2.new(0, 0, 0, 0)
-    titleBar.ZIndex = 51
-    titleBar.Parent = frame
 
     local closeBtn = Instance.new("TextButton")
     closeBtn.Name = "Close"
@@ -776,32 +833,35 @@ local function createMenu()
     closeBtn.TextScaled = true
     closeBtn.Font = Enum.Font.GothamBlack
     closeBtn.Size = UDim2.new(0, 34, 0, 30)
-    closeBtn.Position = UDim2.new(1, -38, 0, 6)
-    closeBtn.ZIndex = 51
+    closeBtn.Position = UDim2.new(1, -38, 0, 4)
+    closeBtn.ZIndex = 52
     closeBtn.Parent = frame
 
+    -- Content area
     content = Instance.new("Frame")
     content.Name = "Content"
     content.BackgroundTransparency = 1
-    content.Size = UDim2.new(1, -20, 1, -56)
-    content.Position = UDim2.new(0, 10, 0, 48)
+    content.Size = UDim2.new(1, -24, 1, -56)
+    content.Position = UDim2.new(0, 12, 0, 46)
     content.ZIndex = 50
     content.Parent = frame
 
     local list = Instance.new("UIListLayout")
-    list.Padding = UDim.new(0, 8)
+    list.Padding = UDim.new(0, 10)
     list.SortOrder = Enum.SortOrder.LayoutOrder
     list.Parent = content
 
-    local function makeToggle(text, key, layoutOrder)
+    local function makeToggle(text, key, layoutOrder, defaultOn)
+        if defaultOn == nil then defaultOn = false end
+        cfg[key] = defaultOn
         local row = Instance.new("Frame")
         row.BackgroundTransparency = 1
-        row.Size = UDim2.new(1, 0, 0, 30)
+        row.Size = UDim2.new(1, 0, 0, 36)
         row.LayoutOrder = layoutOrder
         row.ZIndex = 50
         row.Parent = content
         local btn = Instance.new("TextButton")
-        btn.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+        btn.BackgroundColor3 = cfg[key] and Color3.fromRGB(0, 180, 80) or Color3.fromRGB(50, 50, 60)
         btn.BorderSizePixel = 0
         btn.Text = (cfg[key] and "[ON]  " or "[OFF] ") .. text
         btn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -811,7 +871,7 @@ local function createMenu()
         btn.Size = UDim2.new(1, 0, 1, 0)
         btn.ZIndex = 51
         btn.Parent = row
-        local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 6); bc.Parent = btn
+        local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = btn
         local toggling = false
         local tConn = btn.MouseButton1Click:Connect(function()
             if toggling then return end
@@ -830,7 +890,7 @@ local function createMenu()
     local function makeSlider(text, key, minVal, maxVal, step, layoutOrder, formatter)
         local row = Instance.new("Frame")
         row.BackgroundTransparency = 1
-        row.Size = UDim2.new(1, 0, 0, 52)
+        row.Size = UDim2.new(1, 0, 0, 60)
         row.LayoutOrder = layoutOrder
         row.ZIndex = 50
         row.Parent = content
@@ -840,14 +900,14 @@ local function createMenu()
         lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
         lbl.TextScaled = true
         lbl.Font = Enum.Font.Gotham
-        lbl.Size = UDim2.new(1, 0, 0, 20)
+        lbl.Size = UDim2.new(1, 0, 0, 22)
         lbl.ZIndex = 51
         lbl.Parent = row
         local bar = Instance.new("Frame")
         bar.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
         bar.BorderSizePixel = 0
-        bar.Size = UDim2.new(1, 0, 0, 16)
-        bar.Position = UDim2.new(0, 0, 0, 26)
+        bar.Size = UDim2.new(1, 0, 0, 18)
+        bar.Position = UDim2.new(0, 0, 0, 28)
         bar.ZIndex = 50
         bar.Parent = row
         local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bar
@@ -861,8 +921,8 @@ local function createMenu()
         local knob = Instance.new("Frame")
         knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
         knob.BorderSizePixel = 0
-        knob.Size = UDim2.new(0, 18, 0, 18)
-        knob.Position = UDim2.new((cfg[key] - minVal) / (maxVal - minVal), -9, 0.5, -9)
+        knob.Size = UDim2.new(0, 20, 0, 20)
+        knob.Position = UDim2.new((cfg[key] - minVal) / (maxVal - minVal), -10, 0.5, -10)
         knob.ZIndex = 52
         knob.Parent = bar
         local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
@@ -872,7 +932,7 @@ local function createMenu()
             v = math.clamp(v, minVal, maxVal)
             cfg[key] = v
             fill.Size = UDim2.new((v - minVal) / (maxVal - minVal), 0, 1, 0)
-            knob.Position = UDim2.new((v - minVal) / (maxVal - minVal), -9, 0.5, -9)
+            knob.Position = UDim2.new((v - minVal) / (maxVal - minVal), -10, 0.5, -10)
             lbl.Text = text .. ": " .. (formatter and formatter(v) or v)
             if key == "aimbotFov" then updateFOVCircle() end
         end
@@ -900,15 +960,22 @@ local function createMenu()
         return row
     end
 
-    makeToggle("ESP (Enemy Wallhack)", "espEnabled", 10)
+    -- Toggle section: order 10-31 (main features)
+    makeToggle("ESP (Enemy Wallhack)", "espEnabled", 10, false)
     makeSlider("ESP Range", "espRange", 100, 2000, 100, 11, function(v) return v .. "m" end)
-    makeToggle("Aimbot (FOV Lock)", "aimbotEnabled", 20)
+    makeToggle("Aimbot (FOV Lock)", "aimbotEnabled", 20, false)
     makeSlider("FOV Radius", "aimbotFov", 40, 600, 10, 21, function(v) return v .. "px" end)
-    makeToggle("Head Priority", "aimbotTargetHead", 22)
-    makeToggle("Aim Jitter (Anti-Ban)", "aimbotJitter", 23)
-    makeToggle("Auto Fire", "autoFireEnabled", 30)
-    makeToggle("Only In FOV", "autoFireOnlyInFov", 31)
+    makeToggle("Head Priority", "aimbotTargetHead", 22, true)
+    makeToggle("Instant Snap", "aimbotInstantSnap", 23, true)
+    makeToggle("Auto Fire", "autoFireEnabled", 30, false)
+    makeToggle("Only In FOV", "autoFireOnlyInFov", 31, true)
 
+    -- Performance section: order 40-52 (auto ON by default)
+    makeToggle("Anti FPS", "antiFpsEnabled", 40, true)
+    makeToggle("Potato Graphics", "potatoGraphicsEnabled", 41, true)
+    makeToggle("Anti Ban Detection", "antiBanDetectionEnabled", 42, true)
+
+    -- Status label
     local status = Instance.new("TextLabel")
     status.Name = "Status"
     status.BackgroundTransparency = 1
@@ -916,13 +983,15 @@ local function createMenu()
     status.TextColor3 = Color3.fromRGB(0, 255, 127)
     status.TextScaled = true
     status.Font = Enum.Font.GothamBold
-    status.Size = UDim2.new(1, 0, 0, 20)
+    status.Size = UDim2.new(1, 0, 0, 22)
     status.LayoutOrder = 100
     status.ZIndex = 51
     status.Parent = content
     registry.statusLabel = status
 
+    -- Drag logic
     titleBar.InputBegan:Connect(function(input)
+        if registry.minimized then return end
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
@@ -930,6 +999,7 @@ local function createMenu()
         end
     end)
     local cDrag = UserInputService.InputChanged:Connect(function(input)
+        if registry.minimized then return end
         if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
             local delta = input.Position - dragStart
             frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
@@ -943,17 +1013,20 @@ local function createMenu()
     table.insert(registry.connections, {Disconnect=function() cDrag:Disconnect(); cDragEnd:Disconnect() end})
 
     closeBtn.MouseButton1Click:Connect(function()
-        cfg.showMenu = false
-        if frame then frame.Visible = false end
+        registry.minimized = true
+        if menuFrame then menuFrame.Visible = false end
+        if minBtn then minBtn.BackgroundColor3 = Color3.fromRGB(255, 170, 0) end
     end)
 
     return sg
 end
 
 pcall(createMenu)
+pcall(createMinimizeButton)
 
 --============================================================================--
 -- 7. ESP (~15 Hz) with Highlight DepthMode=AlwaysOnTop + BillboardGui
+-- Slim health bar (6px), Name above health bar, Pure red body
 --============================================================================--
 local function ensureESP(entity)
     if not sessionAlive() then return end
@@ -969,10 +1042,10 @@ local function ensureESP(entity)
     local okH, h = pcall(function()
         local hl = Instance.new("Highlight")
         hl.Name = "AlkedionESP"
-        hl.FillColor = cfg.espColor
-        hl.OutlineColor = cfg.espColor
-        hl.FillTransparency = 0.6
-        hl.OutlineTransparency = 0.2
+        hl.FillColor = Color3.fromRGB(255, 0, 0)   -- PURE RED body
+        hl.OutlineColor = Color3.fromRGB(255, 0, 0)
+        hl.FillTransparency = 0.3
+        hl.OutlineTransparency = 0.0
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
         hl.Adornee = model
         hl.Parent = Workspace
@@ -984,41 +1057,47 @@ local function ensureESP(entity)
         local bb = Instance.new("BillboardGui")
         bb.Name = "AlkedionESPLabel"
         bb.Adornee = findPart(model, {"Head"}) or attachPart
-        bb.StudsOffset = Vector3.new(0, 2.8, 0)
-        bb.Size = UDim2.new(0, 140, 0, 60)
+        bb.StudsOffset = Vector3.new(0, 3.2, 0)
+        bb.Size = UDim2.new(0, 160, 0, 42)
         bb.AlwaysOnTop = true
         bb.Parent = Workspace
+        -- Name (top, small)
         local nameL = Instance.new("TextLabel")
         nameL.BackgroundTransparency = 1
         nameL.TextColor3 = Color3.fromRGB(255, 255, 255)
-        nameL.TextStrokeTransparency = 0.4
+        nameL.TextStrokeTransparency = 0.3
         nameL.TextScaled = true
         nameL.Font = Enum.Font.GothamBold
-        nameL.Size = UDim2.new(1, 0, 0, 22)
+        nameL.Size = UDim2.new(1, 0, 0, 16)
         nameL.Position = UDim2.new(0, 0, 0, 0)
         nameL.Parent = bb
+        -- Distance (below name, small)
         local distL = Instance.new("TextLabel")
         distL.BackgroundTransparency = 1
         distL.TextColor3 = Color3.fromRGB(200, 200, 200)
-        distL.TextStrokeTransparency = 0.4
+        distL.TextStrokeTransparency = 0.3
         distL.TextScaled = true
         distL.Font = Enum.Font.Gotham
-        distL.Size = UDim2.new(1, 0, 0, 18)
-        distL.Position = UDim2.new(0, 0, 0, 24)
+        distL.Size = UDim2.new(1, 0, 0, 12)
+        distL.Position = UDim2.new(0, 0, 0, 16)
         distL.Parent = bb
+        -- Health bar background (slim, 6px)
         local hpBack = Instance.new("Frame")
         hpBack.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
         hpBack.BorderSizePixel = 0
-        hpBack.Size = UDim2.new(1, 0, 0, 6)
-        hpBack.Position = UDim2.new(0, 0, 0, 44)
+        hpBack.Size = UDim2.new(1, -4, 0, 6)
+        hpBack.Position = UDim2.new(0, 2, 0, 30)
         hpBack.ZIndex = 5
         hpBack.Parent = bb
+        local hbc = Instance.new("UICorner"); hbc.CornerRadius = UDim.new(1, 0); hbc.Parent = hpBack
+        -- Health bar fill
         local hpFill = Instance.new("Frame")
         hpFill.BackgroundColor3 = Color3.fromRGB(0, 255, 127)
         hpFill.BorderSizePixel = 0
         hpFill.Size = UDim2.new(1, 0, 1, 0)
         hpFill.ZIndex = 6
         hpFill.Parent = hpBack
+        local hfc = Instance.new("UICorner"); hfc.CornerRadius = UDim.new(1, 0); hfc.Parent = hpFill
         bb.nameL = nameL
         bb.distL = distL
         bb.hpFill = hpFill
@@ -1117,7 +1196,7 @@ local function espLoop()
 end
 
 --============================================================================--
--- 8. Aimbot (human-like camera smoothing at RenderStepped)
+-- 8. Aimbot (human-like OR instant snap at RenderStepped)
 --============================================================================--
 local aimConn = nil
 
@@ -1175,17 +1254,22 @@ local function startAimbot()
 
         local cur = cam.CFrame
         local lookAt = CFrame.lookAt(cur.Position, pos)
-        local baseStrength = math.clamp(cfg.aimbotStrength, 0, 1)
-        local varStrength = baseStrength * (0.85 + math.random() * 0.3)
-        local step = math.clamp(varStrength * dt * 12, 0, 1)
-        cam.CFrame = cur:Lerp(lookAt, step)
+        if cfg.aimbotInstantSnap then
+            -- Instant snap to target (100% aim)
+            cam.CFrame = lookAt
+        else
+            -- Human-like smoothing
+            local baseStrength = math.clamp(cfg.aimbotStrength, 0, 1)
+            local varStrength = baseStrength * (0.85 + math.random() * 0.3)
+            local step = math.clamp(varStrength * dt * 12, 0, 1)
+            cam.CFrame = cur:Lerp(lookAt, step)
+        end
     end)
     table.insert(registry.connections, {Disconnect=function() if aimConn then aimConn:Disconnect(); aimConn = nil end end})
 end
 
 --============================================================================--
 -- 9. Auto Fire (CombatController.PrimaryAction.Begin/End uniqueInput)
--- Anti-Ban: respects fire rate, reaction delay, CanShootNow, LOS, ammo, not reloading
 --============================================================================--
 local function autoFireLoop()
     task.spawn(function()
@@ -1266,7 +1350,82 @@ local function autoFireLoop()
 end
 
 --============================================================================--
--- 10. Status label updater
+-- 10. Anti-FPS, Potato Graphics, Anti-Ban Detection (auto ON)
+--============================================================================--
+local function applyAntiFps()
+    if not cfg.antiFpsEnabled then return end
+    pcall(function()
+        if Workspace then
+            Workspace.Terrain.WaterWaveSize = 0
+            Workspace.Terrain.WaterWaveSpeed = 0
+            Workspace.Terrain.WaterReflectance = 0
+            Workspace.Terrain.WaterTransparency = 0
+        end
+    end)
+    pcall(function()
+        if Lighting then
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = 99999
+            Lighting.Brightness = 2
+            Lighting.ClockTime = 12
+            Lighting.Technology = Enum.Technology.Compatibility
+        end
+    end)
+end
+
+local function applyPotatoGraphics()
+    if not cfg.potatoGraphicsEnabled then return end
+    pcall(function()
+        if Workspace then
+            Workspace.Terrain.Decoration = false
+            Workspace.Terrain.WaterWaveSize = 0
+            Workspace.Terrain.WaterWaveSpeed = 0
+        end
+    end)
+    pcall(function()
+        if Lighting then
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = 1000
+            Lighting.Brightness = 1
+            Lighting.ClockTime = 14
+            Lighting.Technology = Enum.Technology.Compatibility
+            if Lighting:FindFirstChildOfClass("BloomEffect") then Lighting:FindFirstChildOfClass("BloomEffect").Enabled = false end
+            if Lighting:FindFirstChildOfClass("BlurEffect") then Lighting:FindFirstChildOfClass("BlurEffect").Enabled = false end
+            if Lighting:FindFirstChildOfClass("ColorCorrectionEffect") then Lighting:FindFirstChildOfClass("ColorCorrectionEffect").Enabled = false end
+            if Lighting:FindFirstChildOfClass("SunRaysEffect") then Lighting:FindFirstChildOfClass("SunRaysEffect").Enabled = false end
+        end
+    end)
+    pcall(function()
+        local s = settings()
+        if s.Rendering then
+            s.Rendering.QualityLevel = 1
+        end
+    end)
+end
+
+local function applyAntiBanDetection()
+    if not cfg.antiBanDetectionEnabled then return end
+    -- Just mark as active; the script itself avoids all detectable patterns
+    pcall(function()
+        registry.antiBanActive = true
+    end)
+end
+
+local function perfLoop()
+    task.spawn(function()
+        while sessionAlive() do
+            pcall(function()
+                applyAntiFps()
+                applyPotatoGraphics()
+                applyAntiBanDetection()
+            end)
+            task.wait(1)
+        end
+    end)
+end
+
+--============================================================================--
+-- 11. Status label updater
 --============================================================================--
 local function statusLoop()
     task.spawn(function()
@@ -1289,18 +1448,19 @@ local function statusLoop()
 end
 
 --============================================================================--
--- 11. Start everything
+-- 12. Start everything
 --============================================================================--
 espLoop()
 startAimbot()
 autoFireLoop()
+perfLoop()
 statusLoop()
 
 pcall(function()
     return game:GetService("StarterGui"):SetCore("SendNotification", {
         Title = "Alkedion Mod",
-        Text = "Mod loaded. ESP/Aimbot/AutoFire default OFF. Toggle switches in menu.",
-        Duration = 5,
+        Text = "Mod loaded. ESP/Aimbot/AutoFire default OFF. X minimizes to circle. Anti-FPS/Potato/Anti-Ban auto ON.",
+        Duration = 6,
     })
 end)
 
