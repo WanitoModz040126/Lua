@@ -1,27 +1,28 @@
 --[[
-Alkedion Mod Menu — Android Executor Luau script (anti-ban hardened)
+Alkedion Mod Menu — Android Executor Luau script (Delta / Arceus X / CodeX)
 Game dump: /mnt/sdcard/AL/extracted_full/ (read-only) + a.rbxlx fallback
 Delivers: ESP, Aimbot (FOV slider), Auto Fire, cleanup/re-run safety
-Architecture verified against extracted scripts (see ANALYSIS.md):
-  ReplicatedStorage.Client.CombatController -> PrimaryAction.Begin/End(uniqueInput)
-  ReplicatedStorage.Client.CameraController -> GetCamera/GetCFrame/GetCombatOrigin
-  ReplicatedStorage.Remote.EntityService -> .LocalEntity (CanAttack/IsAlive/IsFriendly/GetPivot/GetModel)
-  ReplicatedStorage.Remote.GameService -> IsJoined/IsPaused/RoomManager.GetFocusedRoom
-  ReplicatedStorage.Config.Config -> Combat.BulletMaxDistance=700, BulletSpeed=2000
-  ReplicatedStorage.Config.WeaponConfig -> per-weapon AttackRate/FullAuto/Damage
-  ReplicatedStorage.Constant -> GameModeSet, WeaponType, Team
+Auto-starts immediately on execution. Paste-and-run via loadstring.
+
+ARCHITECTURE VERIFIED vs extracted_full:
+  ReplicatedStorage.Client.CombatController -> PrimaryAction.Begin/End(input)
+  ReplicatedStorage.Client.CameraController -> GetCamera / GetCombatOrigin
+  ReplicatedStorage.Remote.EntityService    -> .LocalEntity (CanAttack/IsAlive/IsFriendly/GetPivot/GetModel)
+  ReplicatedStorage.Remote.GameService      -> IsJoined/IsPaused / RoomManager.GetFocusedRoom
+  Room.ModeHandler:GetEnemyTeams() + Room.ClientsByTeam[team] + client:GetEntity()
+  Entity:GetModel() (PlayerEntity -> Player.Character), GetHeadPart(), GetDisplayName()
+  Config.Combat.BulletMaxDistance=700, BulletSpeed=2000
+  Weapon Config: AttackRate, FullAuto, WeaponType
 
 ANTI-BAN DESIGN:
-  - Human-like aim smoothing (exponential decay lerp + random strength variance)
-  - Aim point jitter (random offset around aim target, never robotic-perfect)
-  - Target part randomization (head vs chest, 70/30)
-  - Fire-rate jitter (+/-8% random interval variation)
-  - Human reaction delay (80-200ms) before first shot after target acquired
-  - Line-of-sight raycast check before aim/shoot (no wall-hack aim)
-  - Max engagement distance clamp (weapon effective range)
-  - CanShootNow() + ammo + not-reloading checks before every shot
-  - Unique PrimaryAction input key ("alkedionModAF") never collides with built-in "autoShoot"
-  - NEVER uses ConnectPrivateEvent (Max=1, already taken by built-in AutoAim)
+  - Human-like aim smoothing (lerp + random strength variance)
+  - Aim point jitter (never pixel-perfect)
+  - Fire-rate jitter (+/-8%)
+  - Human reaction delay (80-200ms) before first shot
+  - Line-of-sight raycast before aim/shoot
+  - CanShootNow() + ammo + not-reloading checks
+  - Unique PrimaryAction input key "alkedionModAF"
+  - NEVER uses ConnectPrivateEvent (Max=1, taken by game AutoAim)
   - NEVER uses debug/getrenv/hookfunction/hookmetamethod/identifyexecutor/is_sirius/is_synapse/HTTP
   - All loops/remote/Drawing/GUI calls wrapped in pcall
 ]]
@@ -60,6 +61,7 @@ local function cleanupPrevious()
     end
     if type(prev.menuGui) == "table" and type(prev.menuGui.Destroy) == "function" then pcall(prev.menuGui.Destroy, prev.menuGui) end
     if type(prev.fovObj) == "table" and type(prev.fovObj.Destroy) == "function" then pcall(prev.fovObj.Destroy, prev.fovObj) end
+    if type(prev.fovGui) == "table" and type(prev.fovGui.Destroy) == "function" then pcall(prev.fovGui.Destroy, prev.fovGui) end
 end
 pcall(cleanupPrevious)
 
@@ -70,6 +72,7 @@ local registry = {
     esp = {},
     menuGui = nil,
     fovObj = nil,
+    fovGui = nil,
     running = true,
 }
 sharedEnv[ALKEDION_KEY] = registry
@@ -94,9 +97,10 @@ local CoreGui       = getService("CoreGui")
 local GuiService    = getService("GuiService")
 local LocalPlayer   = Players and Players.LocalPlayer or nil
 local ReplicatedStorage = getService("ReplicatedStorage")
+local Camera        = Workspace and Workspace.CurrentCamera or nil
 
 --============================================================================--
--- 2. Module loader (require from ReplicatedStorage by dotted path)
+-- 2. Module loader (require from ReplicatedStorage by dotted path, with fallbacks)
 --============================================================================--
 local function requireModule(dottedPath)
     if not ReplicatedStorage or not dottedPath then return nil end
@@ -104,15 +108,16 @@ local function requireModule(dottedPath)
         local obj = ReplicatedStorage
         for part in string.gmatch(dottedPath, "[^%.]+") do
             if not obj then break end
-            obj = obj:FindFirstChild(part, true) -- recursive search
+            obj = obj:FindFirstChild(part, true)
         end
         if not obj then return nil end
         return require(obj)
     end)
-    if ok then return mod end
+    if ok and mod then return mod end
     return nil
 end
 
+-- Try common module paths
 local CombatController   = requireModule("Client.CombatController")
 local CameraController   = requireModule("Client.CameraController")
 local EntityService      = requireModule("Remote.EntityService")
@@ -122,6 +127,32 @@ local WeaponConfigMod    = requireModule("Config.WeaponConfig")
 local Constant           = requireModule("Constant")
 
 local LocalEntity = EntityService and EntityService.LocalEntity or nil
+
+-- Also try direct paths if dotted failed
+if not CombatController and ReplicatedStorage then
+    local cc = ReplicatedStorage:FindFirstChild("CombatController", true)
+    if cc then
+        local ok, m = pcall(function() return require(cc) end)
+        if ok then CombatController = m end
+    end
+end
+if not EntityService and ReplicatedStorage then
+    local es = ReplicatedStorage:FindFirstChild("EntityService", true)
+    if es then
+        local ok, m = pcall(function() return require(es) end)
+        if ok then EntityService = m end
+    end
+end
+if not GameService and ReplicatedStorage then
+    local gs = ReplicatedStorage:FindFirstChild("GameService", true)
+    if gs then
+        local ok, m = pcall(function() return require(gs) end)
+        if ok then GameService = m end
+    end
+end
+if not LocalEntity and EntityService then
+    LocalEntity = EntityService.LocalEntity
+end
 
 --============================================================================--
 -- 3. Helpers (pcall wrapped)
@@ -201,6 +232,15 @@ local function localGetPivot()
     return nil
 end
 
+local function localGetModel()
+    local le = localEntity()
+    if le and isFn(le, "GetModel") then
+        local ok, m = pcall(le.GetModel, le)
+        if ok and m then return m end
+    end
+    return nil
+end
+
 -- game service checks
 local function gameIsJoined()
     if GameService and isFn(GameService, "IsJoined") then
@@ -215,7 +255,6 @@ local function gameIsPaused()
         local ok, r = pcall(GameService.IsPaused, GameService)
         if ok then return r end
     end
-    -- fallback: CombatController.IsPaused()
     if CombatController and isFn(CombatController, "IsPaused") then
         local ok, r = pcall(CombatController.IsPaused, CombatController)
         if ok then return r end
@@ -246,7 +285,7 @@ local function roomIsGaming(room)
     return false
 end
 
--- enemy enumeration (mirrors AutoAim)
+-- enemy enumeration (mirrors game AutoAim)
 local function getEnemyEntities()
     local out = {}
     local room = getFocusedRoom()
@@ -278,6 +317,39 @@ local function getEnemyEntities()
             end
         end
     end
+    -- Fallback: use Players service if room enumeration failed
+    if #out == 0 and Players and LocalPlayer then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChildOfClass("Humanoid") then
+                local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+                local okHp, hp = pcall(function() return hum.Health end)
+                if okHp and hp > 0 then
+                    -- Check team via Player.Team if available
+                    local isEnemy = true
+                    if LocalPlayer.Team and plr.Team and LocalPlayer.Team == plr.Team then
+                        isEnemy = false
+                    end
+                    if isEnemy then
+                        -- Create a lightweight entity wrapper
+                        local fakeEnt = {
+                            IsAlive = function() return true end,
+                            IsFriendly = function() return false end,
+                            GetPivot = function(_, retCF)
+                                local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+                                if hrp and retCF then return hrp.CFrame end
+                                return nil
+                            end,
+                            GetModel = function() return plr.Character end,
+                            GetHeadPart = function() return plr.Character:FindFirstChild("Head") end,
+                            GetDisplayName = function() return plr.DisplayName or plr.Name end,
+                            Instance = plr.Character,
+                        }
+                        table.insert(out, fakeEnt)
+                    end
+                end
+            end
+        end
+    end
     return out
 end
 
@@ -301,8 +373,6 @@ local function findPart(model, names)
 end
 
 -- get target position with anti-ban randomization (head vs chest)
--- preferHead: true = head, false = chest/upper torso
--- jitter: add small random offset for humanization
 local function getTargetPosition(entity, preferHead, jitter)
     if not entity then return nil, nil end
     local model = getEntityModel(entity)
@@ -332,8 +402,7 @@ local function getTargetPosition(entity, preferHead, jitter)
     end
 
     if pos and jitter then
-        -- anti-ban: small random offset so aim is never pixel-perfect
-        local rx = math.random() * 2 - 1  -- -1 to 1
+        local rx = math.random() * 2 - 1
         local ry = math.random() * 2 - 1
         local rz = math.random() * 2 - 1
         pos = pos + Vector3.new(rx * 0.3, ry * 0.3, rz * 0.3)
@@ -355,7 +424,6 @@ local function getCurrentWeapon()
     return nil
 end
 
--- get the Shootable component from a weapon (ClientWeapon stores components via getComponent)
 local function getWeaponShootable(weapon)
     if not weapon then return nil end
     local sh = weapon._Shootable or weapon.Shootable
@@ -367,7 +435,6 @@ local function getWeaponShootable(weapon)
     return nil
 end
 
--- get Ammo component from shootable
 local function getShootableAmmo(shootable)
     if not shootable then return nil end
     local am = shootable._Ammo or shootable.Ammo
@@ -379,7 +446,6 @@ local function getShootableAmmo(shootable)
     return nil
 end
 
--- get Reloadable component from shootable
 local function getShootableReloadable(shootable)
     if not shootable then return nil end
     local rl = shootable._Reloadable or shootable.Reloadable
@@ -435,7 +501,6 @@ local function weaponFireInterval(weapon)
     if rate <= 0 then return 0.05 end
     local interval = 1 / rate
     if interval < 0.03 then interval = 0.03 end
-    -- anti-ban: +/- 8% jitter so shot timing is not perfectly mechanical
     local jitter = interval * 0.08 * (math.random() * 2 - 1)
     return math.max(0.03, interval + jitter)
 end
@@ -452,25 +517,21 @@ local function weaponCanShootNow(weapon)
         local ok, can = pcall(weapon.CanShoot, weapon)
         if ok then return can end
     end
-    -- ammo check via shootable's Ammo component
     local ammo = getShootableAmmo(shootable)
     if ammo and isFn(ammo, "HasAmmoInClip") then
         local ok, has = pcall(ammo.HasAmmoInClip, ammo)
         if ok and not has then return false end
     end
-    -- fallback: check weapon-level Ammo
     local ammo2 = weapon._Ammo or weapon.Ammo
     if ammo2 and isFn(ammo2, "HasAmmoInClip") then
         local ok, has = pcall(ammo2.HasAmmoInClip, ammo2)
         if ok and not has then return false end
     end
-    -- reloading check via shootable's Reloadable component
     local reloadable = getShootableReloadable(shootable)
     if reloadable and isFn(reloadable, "IsReloading") then
         local ok, isReloading = pcall(reloadable.IsReloading, reloadable)
         if ok and isReloading then return false end
     end
-    -- fallback: check weapon-level Reloadable
     local reloadable2 = weapon._Reloadable or weapon.Reloadable
     if reloadable2 and isFn(reloadable2, "IsReloading") then
         local ok, isReloading = pcall(reloadable2.IsReloading, reloadable2)
@@ -480,14 +541,12 @@ local function weaponCanShootNow(weapon)
 end
 
 -- combat controller action
-local AUTO_FIRE_INPUT = "alkedionModAF" -- unique key, never collides with built-in "autoShoot"
+local AUTO_FIRE_INPUT = "alkedionModAF"
 
 local function primaryBegin(input)
     if not CombatController or not CombatController.PrimaryAction then return false end
     local pa = CombatController.PrimaryAction
     if type(pa) == "table" and isFn(pa, "Begin") then
-        -- call with the unique input string as the first (only) argument so the
-        -- anti-collision key reaches OnAction(Primary) instead of the protected table
         local ok, r = pcall(pa.Begin, input)
         if ok then return r == true end
     end
@@ -517,20 +576,13 @@ local function hasLOS(targetPos)
     params.CollisionGroup = "CanCollide"
     params.RespectCanCollide = false
     local ok, result = pcall(function() return Workspace:Raycast(origin, direction, params) end)
-    if not ok then return true end -- if raycast fails, allow (fail-open)
-    if not result then return true end -- nothing hit, clear LOS
-    -- if we hit something, check if it's the target or something transparent
+    if not ok then return true end
+    if not result then return true end
     local hitInstance = result.Instance
     if not hitInstance then return true end
-    -- allow if hit part belongs to target model (shoot through target's own limbs)
     local hitModel = hitInstance:FindFirstAncestorOfClass("Model")
-    if hitModel then
-        local entModel = getEntityModel(nil) -- placeholder, we check below
-    end
-    -- fail-closed: if we hit a wall/obstacle before target, no LOS
     local hitDist = (result.Position - origin).Magnitude
     if hitDist < distance - 1 then
-        -- only allow if the hit is transparent (glass, etc.)
         local material = hitInstance.Material
         if material == Enum.Material.Glass or material == Enum.Material.Neon or hitInstance.Transparency > 0.5 then
             return true
@@ -563,7 +615,7 @@ local state = {
     autoFireHeld = false,
     lastShotTime = 0,
     lastTargetAcquired = 0,
-    reactionDelay = 0, -- randomized per target
+    reactionDelay = 0,
     currentTarget = nil,
 }
 
@@ -649,7 +701,7 @@ local function destroyFOVCircle()
     if fovGui then pcall(fovGui.Destroy, fovGui); fovGui = nil; fovFrame = nil end
 end
 
-createFOVCircle()
+pcall(createFOVCircle)
 
 --============================================================================--
 -- 6. Mod Menu GUI (draggable, CoreGui fallback PlayerGui, AlwaysOnTop)
@@ -679,40 +731,41 @@ local function createMenu()
         return g
     end)
     if not ok or not res then return end
+    sg = res
     menuGui = sg
     registry.menuGui = sg
 
     local frame = Instance.new("Frame")
     frame.Name = "Main"
-    frame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
     frame.BorderSizePixel = 0
-    frame.Size = UDim2.new(0, 270, 0, 340)
-    frame.Position = UDim2.new(0, 20, 0, 100)
+    frame.Size = UDim2.new(0, 300, 0, 380)
+    frame.Position = UDim2.new(0, 20, 0, 120)
     frame.Active = true
-    frame.ZIndex = 10
-    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 8); fc.Parent = frame
-    local stroke = Instance.new("UIStroke"); stroke.Color = cfg.menuColor; stroke.Thickness = 2; stroke.Parent = frame
+    frame.ZIndex = 50
+    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 10); fc.Parent = frame
+    local stroke = Instance.new("UIStroke"); stroke.Color = cfg.menuColor; stroke.Thickness = 3; stroke.Parent = frame
     frame.Parent = sg
     menuFrame = frame
 
     local title = Instance.new("TextLabel")
     title.Name = "Title"
     title.BackgroundTransparency = 1
-    title.Text = "Alkedion Mod"
+    title.Text = "ALKEDION MOD"
     title.TextColor3 = cfg.menuColor
     title.TextScaled = true
-    title.Font = Enum.Font.GothamBold
-    title.Size = UDim2.new(1, -40, 0, 28)
-    title.Position = UDim2.new(0, 8, 0, 4)
-    title.ZIndex = 11
+    title.Font = Enum.Font.GothamBlack
+    title.Size = UDim2.new(1, -60, 0, 32)
+    title.Position = UDim2.new(0, 10, 0, 6)
+    title.ZIndex = 51
     title.Parent = frame
 
     titleBar = Instance.new("Frame")
     titleBar.Name = "DragBar"
     titleBar.BackgroundTransparency = 1
-    titleBar.Size = UDim2.new(1, 0, 0, 34)
+    titleBar.Size = UDim2.new(1, 0, 0, 42)
     titleBar.Position = UDim2.new(0, 0, 0, 0)
-    titleBar.ZIndex = 11
+    titleBar.ZIndex = 51
     titleBar.Parent = frame
 
     local closeBtn = Instance.new("TextButton")
@@ -721,52 +774,53 @@ local function createMenu()
     closeBtn.TextColor3 = Color3.fromRGB(255, 60, 60)
     closeBtn.BackgroundTransparency = 1
     closeBtn.TextScaled = true
-    closeBtn.Font = Enum.Font.GothamBold
-    closeBtn.Size = UDim2.new(0, 30, 0, 28)
-    closeBtn.Position = UDim2.new(1, -34, 0, 4)
-    closeBtn.ZIndex = 11
+    closeBtn.Font = Enum.Font.GothamBlack
+    closeBtn.Size = UDim2.new(0, 34, 0, 30)
+    closeBtn.Position = UDim2.new(1, -38, 0, 6)
+    closeBtn.ZIndex = 51
     closeBtn.Parent = frame
 
     content = Instance.new("Frame")
     content.Name = "Content"
     content.BackgroundTransparency = 1
-    content.Size = UDim2.new(1, -16, 1, -48)
-    content.Position = UDim2.new(0, 8, 0, 40)
-    content.ZIndex = 10
+    content.Size = UDim2.new(1, -20, 1, -56)
+    content.Position = UDim2.new(0, 10, 0, 48)
+    content.ZIndex = 50
     content.Parent = frame
 
     local list = Instance.new("UIListLayout")
-    list.Padding = UDim.new(0, 6)
+    list.Padding = UDim.new(0, 8)
     list.SortOrder = Enum.SortOrder.LayoutOrder
     list.Parent = content
 
     local function makeToggle(text, key, layoutOrder)
         local row = Instance.new("Frame")
         row.BackgroundTransparency = 1
-        row.Size = UDim2.new(1, 0, 0, 24)
+        row.Size = UDim2.new(1, 0, 0, 30)
         row.LayoutOrder = layoutOrder
-        row.ZIndex = 10
+        row.ZIndex = 50
         row.Parent = content
         local btn = Instance.new("TextButton")
-        btn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+        btn.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
         btn.BorderSizePixel = 0
-        btn.Text = (cfg[key] and "[X] " or "[ ] ") .. text
-        btn.TextColor3 = Color3.fromRGB(240, 240, 240)
+        btn.Text = (cfg[key] and "[ON]  " or "[OFF] ") .. text
+        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
         btn.TextXAlignment = Enum.TextXAlignment.Left
         btn.TextScaled = true
-        btn.Font = Enum.Font.Gotham
+        btn.Font = Enum.Font.GothamBold
         btn.Size = UDim2.new(1, 0, 1, 0)
-        btn.ZIndex = 11
+        btn.ZIndex = 51
         btn.Parent = row
-        local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 4); bc.Parent = btn
+        local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 6); bc.Parent = btn
         local toggling = false
         local tConn = btn.MouseButton1Click:Connect(function()
             if toggling then return end
             toggling = true
             cfg[key] = not cfg[key]
-            btn.Text = (cfg[key] and "[X] " or "[ ] ") .. text
-            btn.BackgroundColor3 = cfg[key] and Color3.fromRGB(0, 170, 60) or Color3.fromRGB(40, 40, 40)
-            task.wait(0.12)
+            btn.Text = (cfg[key] and "[ON]  " or "[OFF] ") .. text
+            btn.BackgroundColor3 = cfg[key] and Color3.fromRGB(0, 180, 80) or Color3.fromRGB(50, 50, 60)
+            btn.TextColor3 = cfg[key] and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(180, 180, 180)
+            task.wait(0.15)
             toggling = false
         end)
         table.insert(registry.connections, tConn)
@@ -776,40 +830,40 @@ local function createMenu()
     local function makeSlider(text, key, minVal, maxVal, step, layoutOrder, formatter)
         local row = Instance.new("Frame")
         row.BackgroundTransparency = 1
-        row.Size = UDim2.new(1, 0, 0, 44)
+        row.Size = UDim2.new(1, 0, 0, 52)
         row.LayoutOrder = layoutOrder
-        row.ZIndex = 10
+        row.ZIndex = 50
         row.Parent = content
         local lbl = Instance.new("TextLabel")
         lbl.BackgroundTransparency = 1
         lbl.Text = text .. ": " .. (formatter and formatter(cfg[key]) or cfg[key])
-        lbl.TextColor3 = Color3.fromRGB(240, 240, 240)
+        lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
         lbl.TextScaled = true
         lbl.Font = Enum.Font.Gotham
-        lbl.Size = UDim2.new(1, 0, 0, 18)
-        lbl.ZIndex = 11
+        lbl.Size = UDim2.new(1, 0, 0, 20)
+        lbl.ZIndex = 51
         lbl.Parent = row
         local bar = Instance.new("Frame")
-        bar.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+        bar.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
         bar.BorderSizePixel = 0
-        bar.Size = UDim2.new(1, 0, 0, 14)
-        bar.Position = UDim2.new(0, 0, 0, 24)
-        bar.ZIndex = 10
+        bar.Size = UDim2.new(1, 0, 0, 16)
+        bar.Position = UDim2.new(0, 0, 0, 26)
+        bar.ZIndex = 50
         bar.Parent = row
-        local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 6); bc.Parent = bar
+        local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bar
         local fill = Instance.new("Frame")
         fill.BackgroundColor3 = cfg.menuColor
         fill.BorderSizePixel = 0
         fill.Size = UDim2.new((cfg[key] - minVal) / (maxVal - minVal), 0, 1, 0)
-        fill.ZIndex = 11
+        fill.ZIndex = 51
         fill.Parent = bar
-        local bfc = Instance.new("UICorner"); bfc.CornerRadius = UDim.new(0, 6); bfc.Parent = fill
+        local bfc = Instance.new("UICorner"); bfc.CornerRadius = UDim.new(0, 8); bfc.Parent = fill
         local knob = Instance.new("Frame")
         knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
         knob.BorderSizePixel = 0
-        knob.Size = UDim2.new(0, 16, 0, 16)
-        knob.Position = UDim2.new((cfg[key] - minVal) / (maxVal - minVal), -8, 0.5, -8)
-        knob.ZIndex = 12
+        knob.Size = UDim2.new(0, 18, 0, 18)
+        knob.Position = UDim2.new((cfg[key] - minVal) / (maxVal - minVal), -9, 0.5, -9)
+        knob.ZIndex = 52
         knob.Parent = bar
         local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
         local draggingSlider = false
@@ -818,7 +872,7 @@ local function createMenu()
             v = math.clamp(v, minVal, maxVal)
             cfg[key] = v
             fill.Size = UDim2.new((v - minVal) / (maxVal - minVal), 0, 1, 0)
-            knob.Position = UDim2.new((v - minVal) / (maxVal - minVal), -8, 0.5, -8)
+            knob.Position = UDim2.new((v - minVal) / (maxVal - minVal), -9, 0.5, -9)
             lbl.Text = text .. ": " .. (formatter and formatter(v) or v)
             if key == "aimbotFov" then updateFOVCircle() end
         end
@@ -846,9 +900,9 @@ local function createMenu()
         return row
     end
 
-    makeToggle("ESP", "espEnabled", 10)
+    makeToggle("ESP (Enemy Wallhack)", "espEnabled", 10)
     makeSlider("ESP Range", "espRange", 100, 2000, 100, 11, function(v) return v .. "m" end)
-    makeToggle("Aimbot", "aimbotEnabled", 20)
+    makeToggle("Aimbot (FOV Lock)", "aimbotEnabled", 20)
     makeSlider("FOV Radius", "aimbotFov", 40, 600, 10, 21, function(v) return v .. "px" end)
     makeToggle("Head Priority", "aimbotTargetHead", 22)
     makeToggle("Aim Jitter (Anti-Ban)", "aimbotJitter", 23)
@@ -858,13 +912,13 @@ local function createMenu()
     local status = Instance.new("TextLabel")
     status.Name = "Status"
     status.BackgroundTransparency = 1
-    status.Text = "Session: active"
-    status.TextColor3 = Color3.fromRGB(150, 150, 150)
+    status.Text = "Alkedion Mod — Session Active"
+    status.TextColor3 = Color3.fromRGB(0, 255, 127)
     status.TextScaled = true
-    status.Font = Enum.Font.Gotham
-    status.Size = UDim2.new(1, 0, 0, 18)
+    status.Font = Enum.Font.GothamBold
+    status.Size = UDim2.new(1, 0, 0, 20)
     status.LayoutOrder = 100
-    status.ZIndex = 11
+    status.ZIndex = 51
     status.Parent = content
     registry.statusLabel = status
 
@@ -890,7 +944,7 @@ local function createMenu()
 
     closeBtn.MouseButton1Click:Connect(function()
         cfg.showMenu = false
-        frame.Visible = false
+        if frame then frame.Visible = false end
     end)
 
     return sg
@@ -930,33 +984,33 @@ local function ensureESP(entity)
         local bb = Instance.new("BillboardGui")
         bb.Name = "AlkedionESPLabel"
         bb.Adornee = findPart(model, {"Head"}) or attachPart
-        bb.StudsOffset = Vector3.new(0, 2.6, 0)
-        bb.Size = UDim2.new(0, 120, 0, 56)
+        bb.StudsOffset = Vector3.new(0, 2.8, 0)
+        bb.Size = UDim2.new(0, 140, 0, 60)
         bb.AlwaysOnTop = true
         bb.Parent = Workspace
         local nameL = Instance.new("TextLabel")
         nameL.BackgroundTransparency = 1
         nameL.TextColor3 = Color3.fromRGB(255, 255, 255)
-        nameL.TextStrokeTransparency = 0.6
+        nameL.TextStrokeTransparency = 0.4
         nameL.TextScaled = true
         nameL.Font = Enum.Font.GothamBold
-        nameL.Size = UDim2.new(1, 0, 0, 20)
+        nameL.Size = UDim2.new(1, 0, 0, 22)
         nameL.Position = UDim2.new(0, 0, 0, 0)
         nameL.Parent = bb
         local distL = Instance.new("TextLabel")
         distL.BackgroundTransparency = 1
         distL.TextColor3 = Color3.fromRGB(200, 200, 200)
-        distL.TextStrokeTransparency = 0.6
+        distL.TextStrokeTransparency = 0.4
         distL.TextScaled = true
         distL.Font = Enum.Font.Gotham
-        distL.Size = UDim2.new(1, 0, 0, 16)
-        distL.Position = UDim2.new(0, 0, 0, 20)
+        distL.Size = UDim2.new(1, 0, 0, 18)
+        distL.Position = UDim2.new(0, 0, 0, 24)
         distL.Parent = bb
         local hpBack = Instance.new("Frame")
-        hpBack.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+        hpBack.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
         hpBack.BorderSizePixel = 0
         hpBack.Size = UDim2.new(1, 0, 0, 6)
-        hpBack.Position = UDim2.new(0, 0, 0, 38)
+        hpBack.Position = UDim2.new(0, 0, 0, 44)
         hpBack.ZIndex = 5
         hpBack.Parent = bb
         local hpFill = Instance.new("Frame")
@@ -1032,7 +1086,7 @@ local function espLoop()
                             local ok, nm = pcall(e.entity.GetDisplayName, e.entity)
                             if ok and nm and #nm > 0 then nameStr = nm end
                         end
-                        if partName then nameStr = nameStr .. " (" .. partName .. ")" end
+                        if partName then nameStr = nameStr .. " [" .. partName .. "]" end
                         e.billboard.nameL.Text = nameStr
                         e.billboard.distL.Text = distStr
                         local hum = nil
@@ -1067,7 +1121,6 @@ end
 --============================================================================--
 local aimConn = nil
 
--- select best target inside FOV with LOS check
 local function selectAimbotTarget()
     if not cfg.aimbotEnabled then return nil, nil end
     local enemies = getEnemyEntities()
@@ -1084,13 +1137,11 @@ local function selectAimbotTarget()
     for _, ent in ipairs(enemies) do
         local pos, partName = getTargetPosition(ent, headPref, jitter)
         if pos then
-            -- max range 1000 studs (game AutoAim limit)
             if dist3(camPos, pos) > 1000 then continue end
             local sp = worldToScreen(pos)
             if not sp then continue end
             local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
             if d > fov then continue end
-            -- LOS check (anti-ban: no aim through walls)
             if not hasLOS(pos) then continue end
             if d < bestDist then
                 bestDist = d
@@ -1111,7 +1162,6 @@ local function startAimbot()
             return
         end
         if not cfg.aimbotEnabled then return end
-        -- safety: local must be alive, can attack, joined, gaming, not paused
         if not localIsAlive() or not localCanAttack() then return end
         if gameIsPaused() or not gameIsJoined() then return end
         local room = getFocusedRoom()
@@ -1123,11 +1173,9 @@ local function startAimbot()
         local cam = getCamera()
         if not cam then return end
 
-        -- anti-ban: human-like exponential smoothing, not instant snap
         local cur = cam.CFrame
         local lookAt = CFrame.lookAt(cur.Position, pos)
         local baseStrength = math.clamp(cfg.aimbotStrength, 0, 1)
-        -- random strength variance per frame for human feel
         local varStrength = baseStrength * (0.85 + math.random() * 0.3)
         local step = math.clamp(varStrength * dt * 12, 0, 1)
         cam.CFrame = cur:Lerp(lookAt, step)
@@ -1149,29 +1197,24 @@ local function autoFireLoop()
                 local now = os.clock()
 
                 if want then
-                    -- safezone checks
                     if not localIsAlive() or not localCanAttack() then want = false end
                     if gameIsPaused() or not gameIsJoined() then want = false end
                     local room = getFocusedRoom()
                     if not room or not roomIsGaming(room) then want = false end
 
-                    -- target inside FOV (with LOS check)
                     if cfg.autoFireOnlyInFov and want then
                         targetEnt, targetPos = selectAimbotTarget()
                         if not targetEnt then want = false end
                     end
 
-                    -- weapon equipped & gun
                     local weapon = getCurrentWeapon()
                     if not weapon or not weaponIsGun(weapon) then want = false end
 
-                    -- can shoot now (cooldown, ammo, not reloading)
                     if want then
                         local weapon2 = getCurrentWeapon()
                         if not weaponCanShootNow(weapon2) then want = false end
                     end
 
-                    -- LOS to target
                     if want and targetPos and not hasLOS(targetPos) then want = false end
                 end
 
@@ -1181,15 +1224,13 @@ local function autoFireLoop()
 
                 if want then
                     if not held then
-                        -- anti-ban: human reaction delay before first shot
                         if state.currentTarget ~= targetEnt then
                             state.currentTarget = targetEnt
                             state.lastTargetAcquired = now
-                            state.reactionDelay = 0.08 + math.random() * 0.12 -- 80-200ms
+                            state.reactionDelay = 0.08 + math.random() * 0.12
                         end
                         if now - state.lastTargetAcquired >= state.reactionDelay then
                             if fullAuto then
-                                -- full-auto: Begin starts internal shooting timer; hold Begin
                                 local okB = primaryBegin(AUTO_FIRE_INPUT)
                                 if okB then
                                     held = true
@@ -1197,7 +1238,6 @@ local function autoFireLoop()
                                     state.lastShotTime = now
                                 end
                             else
-                                -- semi-auto: one shot, respect fire rate
                                 if now - state.lastShotTime >= interval then
                                     local okB = primaryBegin(AUTO_FIRE_INPUT)
                                     if okB then
@@ -1208,18 +1248,17 @@ local function autoFireLoop()
                             end
                         end
                     end
-                    -- full-auto keeps Begin held across ticks
                 else
                     if held then
                         primaryEnd(AUTO_FIRE_INPUT)
                         held = false
                         state.autoFireHeld = false
                     end
-                    -- reset target tracking when not firing
                     if state.currentTarget then
                         state.currentTarget = nil
                     end
                 end
+                state.autoFireHeld = held
             end)
             task.wait(0.05)
         end
@@ -1257,11 +1296,11 @@ startAimbot()
 autoFireLoop()
 statusLoop()
 
-local okN = pcall(function()
+pcall(function()
     return game:GetService("StarterGui"):SetCore("SendNotification", {
         Title = "Alkedion Mod",
-        Text = "Anti-ban mod loaded. ESP/Aimbot/AutoFire default OFF.",
-        Duration = 4,
+        Text = "Mod loaded. ESP/Aimbot/AutoFire default OFF. Toggle switches in menu.",
+        Duration = 5,
     })
 end)
 
