@@ -355,6 +355,42 @@ local function getCurrentWeapon()
     return nil
 end
 
+-- get the Shootable component from a weapon (ClientWeapon stores components via getComponent)
+local function getWeaponShootable(weapon)
+    if not weapon then return nil end
+    local sh = weapon._Shootable or weapon.Shootable
+    if sh then return sh end
+    if isFn(weapon, "getComponent") then
+        local ok, comp = pcall(weapon.getComponent, weapon, "Shootable")
+        if ok and comp then return comp end
+    end
+    return nil
+end
+
+-- get Ammo component from shootable
+local function getShootableAmmo(shootable)
+    if not shootable then return nil end
+    local am = shootable._Ammo or shootable.Ammo
+    if am then return am end
+    if isFn(shootable, "getComponent") then
+        local ok, comp = pcall(shootable.getComponent, shootable, "Ammo")
+        if ok and comp then return comp end
+    end
+    return nil
+end
+
+-- get Reloadable component from shootable
+local function getShootableReloadable(shootable)
+    if not shootable then return nil end
+    local rl = shootable._Reloadable or shootable.Reloadable
+    if rl then return rl end
+    if isFn(shootable, "getComponent") then
+        local ok, comp = pcall(shootable.getComponent, shootable, "Reloadable")
+        if ok and comp then return comp end
+    end
+    return nil
+end
+
 local function weaponIsGun(weapon)
     if not weapon then return false end
     local cfg = weapon.Config or {}
@@ -362,7 +398,7 @@ local function weaponIsGun(weapon)
         local wt = cfg.WeaponType
         if Constant and Constant.WeaponType and wt == Constant.WeaponType.Melee then return false end
     end
-    local shootable = weapon._Shootable or weapon.Shootable
+    local shootable = getWeaponShootable(weapon)
     if shootable then return true end
     if isFn(weapon, "OnPrimaryAction") or isFn(weapon, "OnAction") then return true end
     return false
@@ -407,7 +443,7 @@ end
 -- check if weapon can shoot right now (ammo, cooldown, not reloading)
 local function weaponCanShootNow(weapon)
     if not weapon then return false end
-    local shootable = weapon._Shootable or weapon.Shootable
+    local shootable = getWeaponShootable(weapon)
     if shootable and isFn(shootable, "CanShootNow") then
         local ok, can, nextTime = pcall(shootable.CanShootNow, shootable)
         if ok then return can end
@@ -416,16 +452,28 @@ local function weaponCanShootNow(weapon)
         local ok, can = pcall(weapon.CanShoot, weapon)
         if ok then return can end
     end
-    -- ammo check
-    local ammo = weapon._Ammo or weapon.Ammo
+    -- ammo check via shootable's Ammo component
+    local ammo = getShootableAmmo(shootable)
     if ammo and isFn(ammo, "HasAmmoInClip") then
         local ok, has = pcall(ammo.HasAmmoInClip, ammo)
         if ok and not has then return false end
     end
-    -- reloading check
-    local reloadable = weapon._Reloadable or weapon.Reloadable
+    -- fallback: check weapon-level Ammo
+    local ammo2 = weapon._Ammo or weapon.Ammo
+    if ammo2 and isFn(ammo2, "HasAmmoInClip") then
+        local ok, has = pcall(ammo2.HasAmmoInClip, ammo2)
+        if ok and not has then return false end
+    end
+    -- reloading check via shootable's Reloadable component
+    local reloadable = getShootableReloadable(shootable)
     if reloadable and isFn(reloadable, "IsReloading") then
         local ok, isReloading = pcall(reloadable.IsReloading, reloadable)
+        if ok and isReloading then return false end
+    end
+    -- fallback: check weapon-level Reloadable
+    local reloadable2 = weapon._Reloadable or weapon.Reloadable
+    if reloadable2 and isFn(reloadable2, "IsReloading") then
+        local ok, isReloading = pcall(reloadable2.IsReloading, reloadable2)
         if ok and isReloading then return false end
     end
     return true
@@ -438,7 +486,9 @@ local function primaryBegin(input)
     if not CombatController or not CombatController.PrimaryAction then return false end
     local pa = CombatController.PrimaryAction
     if type(pa) == "table" and isFn(pa, "Begin") then
-        local ok, r = pcall(pa.Begin, pa, input)
+        -- call with the unique input string as the first (only) argument so the
+        -- anti-collision key reaches OnAction(Primary) instead of the protected table
+        local ok, r = pcall(pa.Begin, input)
         if ok then return r == true end
     end
     return false
@@ -448,7 +498,7 @@ local function primaryEnd(input)
     if not CombatController or not CombatController.PrimaryAction then return false end
     local pa = CombatController.PrimaryAction
     if type(pa) == "table" and isFn(pa, "End") then
-        local ok, r = pcall(pa.End, pa, input)
+        local ok, r = pcall(pa.End, input)
         if ok then return true end
     end
     return false
